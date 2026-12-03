@@ -8,6 +8,8 @@
 
 TUI applications wrapper with tmux for headless operation.
 
+The name `tuiw` stands for TUI wrapper.
+
 ## Overview
 
 rust-tuiw is a simple CLI wrapper around tmux that enables headless interaction with TUI (Terminal User Interface) applications. It provides an easy-to-use interface for programmatic control and automation of interactive terminal applications.

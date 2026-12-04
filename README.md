@@ -90,6 +90,15 @@ Send keyboard input to a session. `--keys` takes one or more values that are pas
 tuiw session send-keys --session-id 2a638ef5 --keys "echo hello"
 ```
 
+Use `--text` to send input literally. This preserves text such as `Down`, a
+leading dash, or a trailing semicolon. `--keys` still interprets key names.
+
+```bash
+tuiw session send-keys --session-id 2a638ef5 --text Down
+tuiw session send-keys --session-id 2a638ef5 --text --example --no-newline
+tuiw session send-keys --session-id 2a638ef5 --keys=--example --no-newline
+```
+
 To send keys without Enter, use `--no-newline`:
 
 ```bash

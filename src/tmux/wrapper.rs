@@ -22,9 +22,27 @@ pub async fn create_session(session_id: &str, command: &str, cwd: &str) -> Resul
 }
 
 pub async fn send_keys(session_id: &str, keys: &str) -> Result<()> {
-    let session = to_tmux_session_name(session_id);
-    let output = Command::new("tmux")
-        .args(["send-keys", "-t", &session, keys])
+    send_input(session_id, keys, false).await
+}
+
+pub async fn send_text(session_id: &str, text: &str) -> Result<()> {
+    send_input(session_id, text, true).await
+}
+
+async fn send_input(session_id: &str, input: &str, literal: bool) -> Result<()> {
+    let target = format!("={}:", to_tmux_session_name(session_id));
+    let mut command = Command::new("tmux");
+    command.args(["send-keys", "-t", &target]);
+    if literal {
+        command.arg("-l");
+    }
+    // tmux treats a final unescaped semicolon as a command separator.
+    let input = match input.strip_suffix(';') {
+        Some(prefix) => std::borrow::Cow::Owned(format!("{prefix}\\;")),
+        None => std::borrow::Cow::Borrowed(input),
+    };
+    let output = command
+        .args(["--", input.as_ref()])
         .output()
         .await
         .context("failed to execute tmux send-keys")?;

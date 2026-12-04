@@ -60,8 +60,11 @@ pub struct SendKeysArgs {
     #[arg(long, value_name = "STRING", value_parser = parse_string)]
     pub session_id: Option<String>,
     /// Keys passed to tmux send-keys in order (literal text or key names such as Escape, C-c)
-    #[arg(long, value_name = "STRING", num_args = 1.., value_parser = parse_string)]
+    #[arg(long, value_name = "STRING", num_args = 1.., value_parser = parse_string, conflicts_with = "text")]
     pub keys: Option<Vec<String>>,
+    /// Send text verbatim, including strings such as Down or --example
+    #[arg(long, value_name = "STRING", allow_hyphen_values = true)]
+    pub text: Option<String>,
     /// Send Enter after the keys (default)
     #[arg(long, overrides_with = "no_newline")]
     pub newline: bool,
@@ -162,9 +165,16 @@ pub async fn run_client(cli: Cli) -> Result<(), CliError> {
         }
         SessionCommand::SendKeys(args) => {
             let session_id = required(args.session_id, "session-id")?;
-            let keys = required(args.keys, "keys")?;
-            for key in &keys {
-                wrapper::send_keys(&session_id, key).await.map_err(target)?;
+            if let Some(text) = args.text {
+                wrapper::send_text(&session_id, &text)
+                    .await
+                    .map_err(target)?;
+            } else {
+                for key in required(args.keys, "keys or --text")? {
+                    wrapper::send_keys(&session_id, &key)
+                        .await
+                        .map_err(target)?;
+                }
             }
             if !args.no_newline {
                 wrapper::send_keys(&session_id, "Enter")
@@ -258,6 +268,28 @@ mod tests {
         assert_eq!(args.session_id.as_deref(), Some("2a638ef5"));
         assert_eq!(args.keys, Some(vec!["i".to_string(), "Escape".to_string()]));
         assert!(args.no_newline);
+    }
+
+    #[test]
+    fn send_keys_accepts_literal_text_with_leading_dashes() {
+        let cli = run(&[
+            "session",
+            "send-keys",
+            "--session-id",
+            "2a638ef5",
+            "--text",
+            "--example",
+            "--no-newline",
+        ]);
+        let Command::Session(SessionCommand::SendKeys(args)) = cli.command else {
+            panic!("unexpected command");
+        };
+        assert_eq!(args.text.as_deref(), Some("--example"));
+        assert!(args.no_newline);
+        assert_eq!(
+            exit_code(&["session", "send-keys", "--keys", "Down", "--text", "Down"]),
+            EXIT_PARAM
+        );
     }
 
     #[test]

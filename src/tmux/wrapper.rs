@@ -146,11 +146,24 @@ fn send_input(session_id: &str, input: &str, literal: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn capture_pane_with_color(session_id: &str, with_color: bool) -> Result<String> {
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CaptureOptions {
+    pub with_color: bool,
+    pub history: bool,
+    pub join_lines: bool,
+}
+
+pub fn capture_pane(session_id: &str, options: CaptureOptions) -> Result<String> {
     let target = to_exact_pane_target(session_id);
     let mut args = vec!["capture-pane", "-t", &target, "-p"];
-    if with_color {
+    if options.with_color {
         args.push("-e");
+    }
+    if options.history {
+        args.extend(["-S", "-"]);
+    }
+    if options.join_lines {
+        args.push("-J");
     }
 
     let output = Command::new("tmux")

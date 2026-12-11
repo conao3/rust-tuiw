@@ -1,8 +1,9 @@
 use crate::grammar::{CliError, GlobalArgs, emit, parse_string};
-use crate::tmux::wrapper;
+use crate::tmux::wrapper::{self, CaptureOptions};
 use crate::types::{SessionId, is_valid_session_id};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
+use std::time::{Duration, Instant};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -36,6 +37,8 @@ pub enum SessionCommand {
     SendKeys(SendKeysArgs),
     /// Capture the current screen of a session
     GetScreen(GetScreenArgs),
+    /// Wait until the session screen matches a condition
+    WaitForScreen(WaitForScreenArgs),
     /// Kill a session
     DeleteSession(DeleteSessionArgs),
 }
@@ -83,6 +86,34 @@ pub struct GetScreenArgs {
     /// Strip the ANSI color escape sequences
     #[arg(long, overrides_with = "color")]
     pub no_color: bool,
+    /// Include scrollback history above the visible screen
+    #[arg(long, overrides_with = "no_history")]
+    pub history: bool,
+    /// Capture only the visible screen (default)
+    #[arg(long, overrides_with = "history")]
+    pub no_history: bool,
+    /// Join wrapped lines into a single line
+    #[arg(long, overrides_with = "no_join_lines")]
+    pub join_lines: bool,
+    /// Preserve wrapped line breaks (default)
+    #[arg(long, overrides_with = "join_lines")]
+    pub no_join_lines: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct WaitForScreenArgs {
+    /// Session ID printed by create-session
+    #[arg(long, value_name = "STRING", value_parser = parse_string)]
+    pub session_id: Option<String>,
+    /// Wait until this literal substring appears in the scrollback or visible screen
+    #[arg(long, value_name = "STRING", allow_hyphen_values = true)]
+    pub contains: Option<String>,
+    /// Wait until the visible screen stays unchanged for this many milliseconds
+    #[arg(long, value_name = "INTEGER")]
+    pub idle_ms: Option<u64>,
+    /// Maximum time to wait in milliseconds (default: 10000)
+    #[arg(long, value_name = "INTEGER")]
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -143,7 +174,9 @@ fn print_output<T: Serialize>(global: &GlobalArgs, output: &T) -> Result<(), Cli
     Ok(())
 }
 
-const IMMEDIATE_EXIT_CHECK_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+const IMMEDIATE_EXIT_CHECK_DELAY: Duration = Duration::from_millis(50);
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const WAIT_DEFAULT_TIMEOUT_MS: u64 = 10_000;
 
 fn immediate_exit_error(command: &str) -> CliError {
     CliError::Target(format!("command exited immediately: {command}"))
@@ -232,9 +265,89 @@ pub fn run_client(cli: Cli) -> Result<(), CliError> {
         }
         SessionCommand::GetScreen(args) => {
             let session_id = validated_session_id(args.session_id)?;
-            let screen =
-                wrapper::capture_pane_with_color(&session_id, !args.no_color).map_err(target)?;
+            let screen = wrapper::capture_pane(
+                &session_id,
+                CaptureOptions {
+                    with_color: !args.no_color,
+                    history: args.history,
+                    join_lines: args.join_lines,
+                },
+            )
+            .map_err(target)?;
             print_output(&global, &GetScreenOutput { session_id, screen })
+        }
+        SessionCommand::WaitForScreen(args) => {
+            let session_id = validated_session_id(args.session_id)?;
+            if args.contains.is_none() && args.idle_ms.is_none() {
+                return Err(CliError::Param(
+                    "at least one of --contains or --idle-ms is required".to_string(),
+                ));
+            }
+            let timeout = Duration::from_millis(args.timeout_ms.unwrap_or(WAIT_DEFAULT_TIMEOUT_MS));
+            let start = Instant::now();
+            let mut last_visible: Option<String> = None;
+            let mut unchanged_since: Option<Instant> = None;
+
+            loop {
+                let visible = wrapper::capture_pane(
+                    &session_id,
+                    CaptureOptions {
+                        with_color: false,
+                        history: false,
+                        join_lines: false,
+                    },
+                )
+                .map_err(target)?;
+
+                if last_visible.as_deref() != Some(visible.as_str()) {
+                    last_visible = Some(visible.clone());
+                    unchanged_since = Some(Instant::now());
+                }
+
+                let idle_ok = match args.idle_ms {
+                    None => true,
+                    Some(ms) => {
+                        unchanged_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(ms))
+                    }
+                };
+
+                let contains_ok = match args.contains.as_deref() {
+                    None => true,
+                    Some(needle) => {
+                        let full = wrapper::capture_pane(
+                            &session_id,
+                            CaptureOptions {
+                                with_color: false,
+                                history: true,
+                                join_lines: false,
+                            },
+                        )
+                        .map_err(target)?;
+                        full.contains(needle)
+                    }
+                };
+
+                if idle_ok && contains_ok {
+                    return print_output(
+                        &global,
+                        &GetScreenOutput {
+                            session_id,
+                            screen: visible,
+                        },
+                    );
+                }
+
+                let elapsed = start.elapsed();
+                if elapsed >= timeout {
+                    return Err(CliError::Target(format!(
+                        "wait-for-screen timed out after {} ms\n{}",
+                        timeout.as_millis(),
+                        visible
+                    )));
+                }
+
+                std::thread::sleep(WAIT_POLL_INTERVAL.min(timeout - elapsed));
+            }
         }
         SessionCommand::DeleteSession(args) => {
             let session_id = validated_session_id(args.session_id)?;
@@ -363,5 +476,85 @@ mod tests {
         };
         assert_eq!(args.command.as_deref(), Some("vim"));
         assert_eq!(args.cwd.as_deref(), Some("/tmp"));
+    }
+
+    #[test]
+    fn get_screen_paired_flags() {
+        let cli = run(&["session", "get-screen", "--session-id", "2a638ef5"]);
+        let Command::Session(SessionCommand::GetScreen(args)) = cli.command else {
+            panic!("unexpected command");
+        };
+        assert!(!args.no_color);
+        assert!(!args.history);
+        assert!(!args.join_lines);
+
+        let cli = run(&[
+            "session",
+            "get-screen",
+            "--session-id",
+            "2a638ef5",
+            "--history",
+            "--join-lines",
+        ]);
+        let Command::Session(SessionCommand::GetScreen(args)) = cli.command else {
+            panic!("unexpected command");
+        };
+        assert!(args.history);
+        assert!(args.join_lines);
+
+        let cli = run(&[
+            "session",
+            "get-screen",
+            "--session-id",
+            "2a638ef5",
+            "--history",
+            "--no-history",
+            "--join-lines",
+            "--no-join-lines",
+        ]);
+        let Command::Session(SessionCommand::GetScreen(args)) = cli.command else {
+            panic!("unexpected command");
+        };
+        assert!(!args.history);
+        assert!(!args.join_lines);
+
+        let cli = run(&[
+            "session",
+            "get-screen",
+            "--session-id",
+            "2a638ef5",
+            "--no-history",
+            "--history",
+            "--no-join-lines",
+            "--join-lines",
+        ]);
+        let Command::Session(SessionCommand::GetScreen(args)) = cli.command else {
+            panic!("unexpected command");
+        };
+        assert!(args.history);
+        assert!(args.join_lines);
+    }
+
+    #[test]
+    fn wait_for_screen_parses_options() {
+        let cli = run(&[
+            "session",
+            "wait-for-screen",
+            "--session-id",
+            "2a638ef5",
+            "--contains",
+            "--ready",
+            "--idle-ms",
+            "200",
+            "--timeout-ms",
+            "5000",
+        ]);
+        let Command::Session(SessionCommand::WaitForScreen(args)) = cli.command else {
+            panic!("unexpected command");
+        };
+        assert_eq!(args.session_id.as_deref(), Some("2a638ef5"));
+        assert_eq!(args.contains.as_deref(), Some("--ready"));
+        assert_eq!(args.idle_ms, Some(200));
+        assert_eq!(args.timeout_ms, Some(5000));
     }
 }

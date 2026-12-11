@@ -120,7 +120,25 @@ To capture without colors, use `--no-color`:
 tuiw session get-screen --session-id 2a638ef5 --no-color | jq -r .Screen
 ```
 
-#### 5. Close Session
+Use `--history` (paired with `--no-history`, default) to include scrollback above the visible screen, and `--join-lines` (paired with `--no-join-lines`, default) to join wrapped lines into a single line:
+
+```bash
+tuiw session get-screen --session-id 2a638ef5 --history --no-color | jq -r .Screen
+tuiw session get-screen --session-id 2a638ef5 --join-lines --no-color | jq -r .Screen
+```
+
+#### 5. Wait for Screen
+
+Wait until the session screen contains a literal substring (`--contains`), stays unchanged for a duration (`--idle-ms`), or both, up to `--timeout-ms` (default 10000 ms):
+
+```bash
+tuiw session wait-for-screen --session-id 2a638ef5 --contains READY --timeout-ms 5000
+tuiw session wait-for-screen --session-id 2a638ef5 --idle-ms 200
+```
+
+`--contains` matches against scrollback plus the visible screen with ANSI colors stripped. `--idle-ms` watches the visible screen only; it is meant for static prompts, and a TUI that redraws continuously will never become idle. On success, `wait-for-screen` prints the same JSON as `get-screen` (`SessionId` and `Screen`). On timeout, it exits with code 254 and prints the last visible screen to stderr.
+
+#### 6. Close Session
 
 Terminate a session:
 

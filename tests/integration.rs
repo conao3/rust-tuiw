@@ -1,11 +1,72 @@
 mod common;
 
-use common::TmuxTestEnv;
-use serde_json::Value;
+use common::{
+    TmuxTestEnv, assert_exit, assert_output, assert_success, describe, json_of,
+    output_with_deadline, screen_of, session_id_of,
+};
+use std::collections::BTreeSet;
+use std::process::Output;
 use std::time::{Duration, Instant};
 
-fn parse_json(stdout: &[u8]) -> Value {
-    serde_json::from_slice(stdout).expect("stdout should be valid JSON")
+fn stderr_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// A successful `list-sessions` run and its `Sessions` entries.
+struct Listing {
+    output: Output,
+    sessions: Vec<serde_json::Value>,
+}
+
+impl Listing {
+    fn ids(&self) -> BTreeSet<String> {
+        self.sessions
+            .iter()
+            .map(|s| {
+                s["SessionId"]
+                    .as_str()
+                    .unwrap_or("<not a string>")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[track_caller]
+    fn entry(&self, id: &str) -> &serde_json::Value {
+        match self.sessions.iter().find(|s| s["SessionId"] == id) {
+            Some(entry) => entry,
+            None => panic!("{id} is not listed\n{}", describe(&self.output)),
+        }
+    }
+
+    #[track_caller]
+    fn check(&self, ok: bool, what: &str) {
+        assert_output(&self.output, ok, what);
+    }
+}
+
+#[track_caller]
+fn list(env: &TmuxTestEnv) -> Listing {
+    let output = env.run(&["session", "list-sessions"]);
+    assert_success(&output, "list-sessions");
+    let sessions = match json_of(&output)["Sessions"].as_array() {
+        Some(sessions) => sessions.clone(),
+        None => panic!("no Sessions array\n{}", describe(&output)),
+    };
+    Listing { output, sessions }
+}
+
+fn wait_contains(env: &TmuxTestEnv, id: &str, needle: &str, timeout_ms: &str) -> Output {
+    env.run(&[
+        "session",
+        "wait-for-screen",
+        "--session-id",
+        id,
+        "--contains",
+        needle,
+        "--timeout-ms",
+        timeout_ms,
+    ])
 }
 
 #[test]
@@ -21,80 +82,28 @@ fn tmux_session_lifecycle() {
         "--cwd",
         "/tmp",
     ]);
-    assert!(
-        create.status.success(),
-        "create-session failed: {}",
-        String::from_utf8_lossy(&create.stderr)
-    );
-    let session_id = parse_json(&create.stdout)["SessionId"]
-        .as_str()
-        .expect("SessionId should be a string")
-        .to_string();
+    let session_id = session_id_of(&create);
 
-    let ready = env.wait_for_screen(&session_id, "READY", Duration::from_secs(5));
-    assert!(
-        ready.contains("READY"),
-        "session did not become ready: {ready}"
-    );
+    env.poll_screen_for(&session_id, "READY", Duration::from_secs(5));
 
-    let send1 = env.run(&[
-        "session",
-        "send-keys",
-        "--session-id",
-        &session_id,
-        "--keys",
-        "hello",
-    ]);
-    assert!(
-        send1.status.success(),
-        "send-keys --keys failed: {}",
-        String::from_utf8_lossy(&send1.stderr)
-    );
-
-    let send2 = env.run(&[
-        "session",
-        "send-keys",
-        "--session-id",
-        &session_id,
-        "--text",
-        "Down",
-    ]);
-    assert!(
-        send2.status.success(),
-        "send-keys --text Down failed: {}",
-        String::from_utf8_lossy(&send2.stderr)
-    );
-
-    let send3 = env.run(&[
-        "session",
-        "send-keys",
-        "--session-id",
-        &session_id,
-        "--text",
-        "--日本語;",
-    ]);
-    assert!(
-        send3.status.success(),
-        "send-keys --text literal failed: {}",
-        String::from_utf8_lossy(&send3.stderr)
-    );
+    for (args, what) in [
+        (vec!["--keys", "hello"], "send-keys --keys"),
+        (vec!["--text", "Down"], "send-keys --text Down"),
+        (vec!["--text", "--日本語;"], "send-keys --text literal"),
+    ] {
+        let mut full = vec!["session", "send-keys", "--session-id", &session_id];
+        full.extend(args);
+        assert_success(&env.run(&full), what);
+    }
 
     let expected = "<hello>\n<Down>\n<--日本語;>";
-    let screen = env.wait_for_screen(&session_id, expected, Duration::from_secs(5));
-    assert!(
-        screen.contains(expected),
-        "unexpected terminal output: {screen}"
-    );
+    env.poll_screen_for(&session_id, expected, Duration::from_secs(5));
 
     let delete = env.run(&["session", "delete-session", "--session-id", &session_id]);
-    assert!(
-        delete.status.success(),
-        "delete-session failed: {}",
-        String::from_utf8_lossy(&delete.stderr)
-    );
+    assert_success(&delete, "delete-session");
 
     let after = env.run(&["session", "get-screen", "--session-id", &session_id]);
-    assert_eq!(after.status.code(), Some(254));
+    assert_exit(&after, 254, "get-screen after delete");
 }
 
 #[test]
@@ -110,12 +119,7 @@ fn create_session_missing_cwd_exits_254() {
         "--cwd",
         &missing_dir.to_string_lossy(),
     ]);
-    assert_eq!(
-        output.status.code(),
-        Some(254),
-        "expected exit 254, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_exit(&output, 254, "create-session with a missing --cwd");
 }
 
 #[test]
@@ -124,39 +128,23 @@ fn missing_tmux_in_path_exits_254_with_install_hint() {
     let empty_dir = env.temp_dir().join("empty-path");
     std::fs::create_dir_all(&empty_dir).expect("create empty PATH dir");
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_tuiw"))
-        .env("PATH", &empty_dir)
-        .env_remove("TMUX")
-        .env_remove("TMUX_PANE")
-        .args(["session", "list-sessions"])
-        .output()
-        .expect("execute tuiw binary");
+    let mut cmd = env.command();
+    cmd.env("PATH", &empty_dir)
+        .args(["session", "list-sessions"]);
+    let output = output_with_deadline(cmd, "tuiw with an empty PATH");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        output.status.code(),
-        Some(254),
-        "expected exit 254, stderr: {stderr}"
-    );
-    assert!(
-        stderr.contains("tmux not found"),
-        "expected stderr to mention 'tmux not found', got: {stderr}"
+    assert_exit(&output, 254, "list-sessions without tmux");
+    assert_output(
+        &output,
+        stderr_of(&output).contains("tmux not found"),
+        "stderr should mention 'tmux not found'",
     );
 }
 
 #[test]
 fn invalid_session_ids_exit_252_without_affecting_live_session() {
     let env = TmuxTestEnv::new();
-    let create = env.run(&["session", "create-session", "--command", "sleep 30"]);
-    assert!(
-        create.status.success(),
-        "create-session failed: {}",
-        String::from_utf8_lossy(&create.stderr)
-    );
-    let live_id = parse_json(&create.stdout)["SessionId"]
-        .as_str()
-        .expect("SessionId")
-        .to_string();
+    let live_id = env.create("sleep 30");
 
     let prefix = live_id[..4].to_string();
     let too_long = format!("{live_id}0");
@@ -174,40 +162,33 @@ fn invalid_session_ids_exit_252_without_affecting_live_session() {
                 "a",
             ],
             vec!["session", "delete-session", "--session-id", bad_id],
+            vec![
+                "session",
+                "wait-for-screen",
+                "--session-id",
+                bad_id,
+                "--idle-ms",
+                "1",
+            ],
         ] {
             let output = env.run(&args);
-            assert_eq!(
-                output.status.code(),
-                Some(252),
-                "expected exit 252 for args {args:?}, got {:?}, stderr: {}",
-                output.status.code(),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                stderr.contains("--session-id"),
-                "expected stderr to mention --session-id for {args:?}, got: {stderr}"
+            assert_exit(&output, 252, &format!("{args:?}"));
+            assert_output(
+                &output,
+                stderr_of(&output).contains("--session-id"),
+                &format!("stderr should mention --session-id for {args:?}"),
             );
         }
     }
 
     let check_live = env.run(&["session", "get-screen", "--session-id", &live_id]);
-    assert!(
-        check_live.status.success(),
-        "live session should still exist: {}",
-        String::from_utf8_lossy(&check_live.stderr)
-    );
+    assert_success(&check_live, "get-screen on the live session");
 }
 
 #[test]
 fn delete_nonexistent_valid_session_id_exits_254() {
     let env = TmuxTestEnv::new();
-    let create = env.run(&["session", "create-session", "--command", "sleep 30"]);
-    assert!(create.status.success());
-    let live_id = parse_json(&create.stdout)["SessionId"]
-        .as_str()
-        .expect("SessionId")
-        .to_string();
+    let live_id = env.create("sleep 30");
 
     let missing_id = if live_id == "00000000" {
         "ffffffff"
@@ -215,18 +196,13 @@ fn delete_nonexistent_valid_session_id_exits_254() {
         "00000000"
     };
     let output = env.run(&["session", "delete-session", "--session-id", missing_id]);
-    assert_eq!(
-        output.status.code(),
-        Some(254),
-        "expected exit 254, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_exit(&output, 254, "delete-session of a missing id");
 }
 
 #[test]
 fn parallel_create_session_and_list_sessions() {
     let env = TmuxTestEnv::new();
-    let mut ids = std::collections::BTreeSet::new();
+    let mut ids = BTreeSet::new();
 
     let results: Vec<_> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..16)
@@ -236,81 +212,35 @@ fn parallel_create_session_and_list_sessions() {
     });
 
     for output in results {
-        assert!(
-            output.status.success(),
-            "parallel create-session failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let id = parse_json(&output.stdout)["SessionId"]
-            .as_str()
-            .expect("SessionId")
-            .to_string();
-        assert!(ids.insert(id), "duplicate SessionId returned");
+        let id = session_id_of(&output);
+        assert_output(&output, ids.insert(id), "duplicate SessionId returned");
     }
     assert_eq!(ids.len(), 16);
 
-    let list = env.run(&["session", "list-sessions"]);
-    assert!(
-        list.status.success(),
-        "list-sessions failed: {}",
-        String::from_utf8_lossy(&list.stderr)
-    );
-    let listed: std::collections::BTreeSet<String> = parse_json(&list.stdout)["Sessions"]
-        .as_array()
-        .expect("Sessions array")
-        .iter()
-        .map(|s| s["SessionId"].as_str().expect("SessionId").to_string())
-        .collect();
-    assert_eq!(listed, ids);
+    let listing = list(&env);
+    listing.check(listing.ids() == ids, &format!("expected exactly {ids:?}"));
 }
 
 #[test]
 fn list_sessions_round_trips_command_with_tab_and_newline() {
     let env = TmuxTestEnv::new();
     let cmd = "sh -c 'true\t# tab\nsleep 30'";
-    let create = env.run(&["session", "create-session", "--command", cmd]);
-    assert!(
-        create.status.success(),
-        "create-session failed: {}",
-        String::from_utf8_lossy(&create.stderr)
-    );
-    let id = parse_json(&create.stdout)["SessionId"]
-        .as_str()
-        .expect("SessionId")
-        .to_string();
+    let id = env.create(cmd);
 
-    let list = env.run(&["session", "list-sessions"]);
-    assert!(
-        list.status.success(),
-        "list-sessions failed: {}",
-        String::from_utf8_lossy(&list.stderr)
+    let listing = list(&env);
+    listing.check(
+        listing.entry(&id)["Command"] == cmd,
+        &format!("Command should be {cmd:?}"),
     );
-    let sessions = parse_json(&list.stdout)["Sessions"]
-        .as_array()
-        .expect("Sessions array")
-        .clone();
-    let entry = sessions
-        .iter()
-        .find(|s| s["SessionId"].as_str() == Some(id.as_str()))
-        .expect("created session should be listed");
-    assert_eq!(entry["Command"].as_str(), Some(cmd));
 }
 
 #[test]
 fn home_config_tuiw_dir_is_never_created() {
     let env = TmuxTestEnv::new();
-    let create = env.run(&["session", "create-session", "--command", "sleep 30"]);
-    assert!(create.status.success());
-    let id = parse_json(&create.stdout)["SessionId"]
-        .as_str()
-        .expect("SessionId")
-        .to_string();
-
-    let list = env.run(&["session", "list-sessions"]);
-    assert!(list.status.success());
-
+    let id = env.create("sleep 30");
+    list(&env);
     let delete = env.run(&["session", "delete-session", "--session-id", &id]);
-    assert!(delete.status.success());
+    assert_success(&delete, "delete-session");
 
     assert!(
         !env.home_dir().join(".config").join("tuiw").exists(),
@@ -327,34 +257,19 @@ fn create_session_nonexistent_command_exits_254() {
         "--command",
         "nonexistent-command-xyz",
     ]);
-    assert_eq!(
-        output.status.code(),
-        Some(254),
-        "expected exit 254, got {:?}, stdout: {}, stderr: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        output.stdout.is_empty(),
-        "stdout should be empty on immediate exit, got: {}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
+    assert_exit(&output, 254, "create-session of a missing command");
+    assert_output(&output, output.stdout.is_empty(), "stdout should be empty");
+    let stderr = stderr_of(&output);
+    assert_output(
+        &output,
         stderr.contains("exited immediately") && stderr.contains("nonexistent-command-xyz"),
-        "stderr should report immediate exit and command name, got: {stderr}"
+        "stderr should report immediate exit and command name",
     );
 
-    let list = env.run(&["session", "list-sessions"]);
-    assert!(list.status.success());
-    let sessions = parse_json(&list.stdout)["Sessions"]
-        .as_array()
-        .expect("Sessions array")
-        .clone();
-    assert!(
-        sessions.is_empty(),
-        "no tuiw-* session should remain, got: {sessions:?}"
+    let listing = list(&env);
+    listing.check(
+        listing.sessions.is_empty(),
+        "no tuiw-* session should remain",
     );
 }
 
@@ -362,23 +277,13 @@ fn create_session_nonexistent_command_exits_254() {
 fn create_session_true_command_exits_254() {
     let env = TmuxTestEnv::new();
     let output = env.run(&["session", "create-session", "--command", "true"]);
-    assert_eq!(
-        output.status.code(),
-        Some(254),
-        "expected exit 254 for `true`, got {:?}, stdout: {}, stderr: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        output.stdout.is_empty(),
-        "stdout should be empty, got: {}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
+    assert_exit(&output, 254, "create-session --command true");
+    assert_output(&output, output.stdout.is_empty(), "stdout should be empty");
+    let stderr = stderr_of(&output);
+    assert_output(
+        &output,
         stderr.contains("exited immediately") && stderr.contains("true"),
-        "stderr should report immediate exit and command name, got: {stderr}"
+        "stderr should report immediate exit and command name",
     );
 }
 
@@ -386,26 +291,11 @@ fn create_session_true_command_exits_254() {
 fn create_session_bash_succeeds_five_times() {
     let env = TmuxTestEnv::new();
     for i in 0..5 {
-        let create = env.run(&["session", "create-session", "--command", "bash"]);
-        assert!(
-            create.status.success(),
-            "iteration {i}: create-session --command bash failed: {}",
-            String::from_utf8_lossy(&create.stderr)
-        );
-        let id = parse_json(&create.stdout)["SessionId"]
-            .as_str()
-            .expect("SessionId")
-            .to_string();
-
+        let id = env.create("bash");
         let screen = env.run(&["session", "get-screen", "--session-id", &id]);
-        assert!(
-            screen.status.success(),
-            "iteration {i}: bash session {id} should exist: {}",
-            String::from_utf8_lossy(&screen.stderr)
-        );
-
+        assert_success(&screen, &format!("iteration {i}: get-screen of bash"));
         let delete = env.run(&["session", "delete-session", "--session-id", &id]);
-        assert!(delete.status.success());
+        assert_success(&delete, &format!("iteration {i}: delete-session"));
     }
 }
 
@@ -414,72 +304,35 @@ fn create_session_empty_or_whitespace_command_exits_252() {
     let env = TmuxTestEnv::new();
     for bad_cmd in ["", "   "] {
         let output = env.run(&["session", "create-session", "--command", bad_cmd]);
-        assert_eq!(
-            output.status.code(),
-            Some(252),
-            "expected exit 252 for --command {bad_cmd:?}, got {:?}, stdout: {}, stderr: {}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+        assert_exit(
+            &output,
+            252,
+            &format!("create-session --command {bad_cmd:?}"),
         );
     }
 
-    let list = env.run(&["session", "list-sessions"]);
-    assert!(list.status.success());
-    let sessions = parse_json(&list.stdout)["Sessions"]
-        .as_array()
-        .expect("Sessions array")
-        .clone();
-    assert!(
-        sessions.is_empty(),
-        "no session should have been created, got: {sessions:?}"
+    let listing = list(&env);
+    listing.check(
+        listing.sessions.is_empty(),
+        "no session should have been created",
     );
 }
 
 #[test]
 fn get_screen_history_includes_scrollback() {
     let env = TmuxTestEnv::new();
-    let create = env.run(&[
-        "session",
-        "create-session",
-        "--command",
-        "sh -c 'seq 1 100; echo DONE_SEQ; sleep 30'",
-    ]);
-    assert!(
-        create.status.success(),
-        "create-session failed: {}",
-        String::from_utf8_lossy(&create.stderr)
-    );
-    let id = parse_json(&create.stdout)["SessionId"]
-        .as_str()
-        .expect("SessionId")
-        .to_string();
+    let id = env.create("sh -c 'seq 1 100; echo DONE_SEQ; sleep 30'");
 
-    let wait = env.run(&[
-        "session",
-        "wait-for-screen",
-        "--session-id",
-        &id,
-        "--contains",
-        "DONE_SEQ",
-        "--timeout-ms",
-        "5000",
-    ]);
-    assert!(
-        wait.status.success(),
-        "wait-for-screen failed: {}",
-        String::from_utf8_lossy(&wait.stderr)
+    assert_success(
+        &wait_contains(&env, &id, "DONE_SEQ", "5000"),
+        "wait DONE_SEQ",
     );
 
     let visible = env.run(&["session", "get-screen", "--session-id", &id, "--no-color"]);
-    assert!(visible.status.success());
-    let visible_screen = parse_json(&visible.stdout)["Screen"]
-        .as_str()
-        .expect("Screen")
-        .to_string();
-    assert!(
-        !visible_screen.contains("1\n2\n"),
-        "visible screen should not contain scrolled-off lines 1..2: {visible_screen}"
+    assert_output(
+        &visible,
+        !screen_of(&visible).contains("1\n2\n"),
+        "visible screen should not contain scrolled-off lines 1..2",
     );
 
     let history = env.run(&[
@@ -490,11 +343,7 @@ fn get_screen_history_includes_scrollback() {
         "--history",
         "--no-color",
     ]);
-    assert!(history.status.success());
-    let history_screen = parse_json(&history.stdout)["Screen"]
-        .as_str()
-        .expect("Screen")
-        .to_string();
+    let history_screen = screen_of(&history);
     let lines: Vec<&str> = history_screen.lines().map(str::trim).collect();
     let mut cursor = 0usize;
     for n in 1..=100 {
@@ -503,7 +352,10 @@ fn get_screen_history_includes_scrollback() {
             .iter()
             .position(|line| *line == needle)
             .unwrap_or_else(|| {
-                panic!("missing number {n} in order in history output:\n{history_screen}")
+                panic!(
+                    "missing number {n} in order in history output\n{}",
+                    describe(&history)
+                )
             });
         cursor += pos + 1;
     }
@@ -514,53 +366,20 @@ fn get_screen_join_lines_merges_wrapped_lines() {
     let env = TmuxTestEnv::new();
     let long_line = format!("START_{}_END", "a".repeat(90));
     let cmd = format!("sh -c 'printf \"%s\\n\" \"{long_line}\"; sleep 30'");
-    let create = env.run(&["session", "create-session", "--command", &cmd]);
-    assert!(
-        create.status.success(),
-        "create-session failed: {}",
-        String::from_utf8_lossy(&create.stderr)
-    );
-    let id = parse_json(&create.stdout)["SessionId"]
-        .as_str()
-        .expect("SessionId")
-        .to_string();
+    let id = env.create(&cmd);
 
-    let wait = env.run(&[
-        "session",
-        "wait-for-screen",
-        "--session-id",
-        &id,
-        "--contains",
-        "_END",
-        "--timeout-ms",
-        "5000",
-    ]);
-    assert!(
-        wait.status.success(),
-        "wait-for-screen failed: {}",
-        String::from_utf8_lossy(&wait.stderr)
-    );
+    assert_success(&wait_contains(&env, &id, "_END", "5000"), "wait _END");
 
     let without_join = env.run(&["session", "get-screen", "--session-id", &id, "--no-color"]);
-    assert!(without_join.status.success());
-    let screen_split = parse_json(&without_join.stdout)["Screen"]
-        .as_str()
-        .expect("Screen")
-        .to_string();
-    assert!(
-        !screen_split.lines().any(|line| line.contains(&long_line)),
-        "without --join-lines, >80-char line should wrap across two lines:\n{screen_split}"
-    );
-    let start_idx = screen_split
-        .lines()
-        .position(|line| line.contains("START_"))
-        .expect("START_ line should exist");
-    assert!(
-        screen_split
-            .lines()
-            .nth(start_idx + 1)
-            .is_some_and(|line| line.contains("_END")),
-        "wrapped continuation should appear on the next line:\n{screen_split}"
+    let screen_split = screen_of(&without_join);
+    let lines: Vec<&str> = screen_split.lines().collect();
+    assert_output(
+        &without_join,
+        !lines.iter().any(|line| line.contains(&long_line))
+            && lines
+                .windows(2)
+                .any(|pair| pair[0].contains("START_") && pair[1].contains("_END")),
+        "without --join-lines, the >80-char line should wrap onto the next row",
     );
 
     let with_join = env.run(&[
@@ -571,58 +390,30 @@ fn get_screen_join_lines_merges_wrapped_lines() {
         "--join-lines",
         "--no-color",
     ]);
-    assert!(with_join.status.success());
-    let screen_joined = parse_json(&with_join.stdout)["Screen"]
-        .as_str()
-        .expect("Screen")
-        .to_string();
-    assert!(
-        screen_joined.lines().any(|line| line.contains(&long_line)),
-        "with --join-lines, >80-char line should come back as one line:\n{screen_joined}"
+    assert_output(
+        &with_join,
+        screen_of(&with_join)
+            .lines()
+            .any(|line| line.contains(&long_line)),
+        "with --join-lines, the >80-char line should come back as one line",
     );
 }
 
 #[test]
 fn wait_for_screen_contains_and_followup_send_keys() {
     let env = TmuxTestEnv::new();
-    let create = env.run(&[
-        "session",
-        "create-session",
-        "--command",
-        "sh -c 'sleep 0.5; echo READY; read x; echo \"got:$x\"; sleep 30'",
-    ]);
-    assert!(
-        create.status.success(),
-        "create-session failed: {}",
-        String::from_utf8_lossy(&create.stderr)
-    );
-    let id = parse_json(&create.stdout)["SessionId"]
-        .as_str()
-        .expect("SessionId")
-        .to_string();
+    let id = env.create("sh -c 'sleep 0.5; echo READY; read x; echo \"got:$x\"; sleep 30'");
 
-    let wait_ready = env.run(&[
-        "session",
-        "wait-for-screen",
-        "--session-id",
-        &id,
-        "--contains",
-        "READY",
-        "--timeout-ms",
-        "5000",
-    ]);
-    assert!(
-        wait_ready.status.success(),
-        "wait-for-screen READY failed: {}",
-        String::from_utf8_lossy(&wait_ready.stderr)
+    let wait_ready = wait_contains(&env, &id, "READY", "5000");
+    assert_output(
+        &wait_ready,
+        json_of(&wait_ready)["SessionId"] == id.as_str(),
+        "SessionId should be echoed",
     );
-    let ready_json = parse_json(&wait_ready.stdout);
-    assert_eq!(ready_json["SessionId"].as_str(), Some(id.as_str()));
-    assert!(
-        ready_json["Screen"]
-            .as_str()
-            .is_some_and(|s| s.contains("READY")),
-        "expected Screen in JSON output, got: {ready_json}"
+    assert_output(
+        &wait_ready,
+        screen_of(&wait_ready).contains("READY"),
+        "Screen should contain READY",
     );
 
     let send = env.run(&[
@@ -633,139 +424,66 @@ fn wait_for_screen_contains_and_followup_send_keys() {
         "--text",
         "hello",
     ]);
-    assert!(
-        send.status.success(),
-        "send-keys failed: {}",
-        String::from_utf8_lossy(&send.stderr)
-    );
+    assert_success(&send, "send-keys --text hello");
 
-    let wait_got = env.run(&[
-        "session",
-        "wait-for-screen",
-        "--session-id",
-        &id,
-        "--contains",
-        "got:hello",
-        "--timeout-ms",
-        "5000",
-    ]);
-    assert!(
-        wait_got.status.success(),
-        "wait-for-screen got:hello failed: {}",
-        String::from_utf8_lossy(&wait_got.stderr)
+    assert_success(
+        &wait_contains(&env, &id, "got:hello", "5000"),
+        "wait got:hello",
     );
 }
 
 #[test]
 fn wait_for_screen_timeout_exits_254_with_screen_on_stderr() {
     let env = TmuxTestEnv::new();
-    let create = env.run(&[
-        "session",
-        "create-session",
-        "--command",
-        "sh -c 'echo VISIBLE_MARKER; sleep 30'",
-    ]);
-    assert!(create.status.success());
-    let id = parse_json(&create.stdout)["SessionId"]
-        .as_str()
-        .expect("SessionId")
-        .to_string();
+    let id = env.create("sh -c 'echo VISIBLE_MARKER; sleep 30'");
 
-    let wait_marker = env.run(&[
-        "session",
-        "wait-for-screen",
-        "--session-id",
-        &id,
-        "--contains",
-        "VISIBLE_MARKER",
-        "--timeout-ms",
-        "5000",
-    ]);
-    assert!(wait_marker.status.success());
+    assert_success(
+        &wait_contains(&env, &id, "VISIBLE_MARKER", "5000"),
+        "wait VISIBLE_MARKER",
+    );
 
     let start = Instant::now();
-    let timeout = env.run(&[
-        "session",
-        "wait-for-screen",
-        "--session-id",
-        &id,
-        "--contains",
-        "never-printed",
-        "--timeout-ms",
-        "300",
-    ]);
+    let timeout = wait_contains(&env, &id, "never-printed", "300");
     let elapsed = start.elapsed();
 
-    assert_eq!(timeout.status.code(), Some(254));
-    assert!(
+    assert_exit(&timeout, 254, "wait never-printed");
+    assert_output(
+        &timeout,
         elapsed < Duration::from_secs(2),
-        "wait-for-screen timed out too slowly: {elapsed:?}"
+        &format!("wait-for-screen timed out too slowly: {elapsed:?}"),
     );
-    let stderr = String::from_utf8_lossy(&timeout.stderr);
-    assert!(
-        stderr.contains("VISIBLE_MARKER"),
-        "stderr should contain the last visible screen, got: {stderr}"
+    let stderr = stderr_of(&timeout);
+    assert_output(
+        &timeout,
+        stderr.starts_with("wait-for-screen timed out after 300 ms\n")
+            && stderr.contains("VISIBLE_MARKER"),
+        "stderr should report the timeout and the last visible screen",
     );
 }
 
 #[test]
 fn wait_for_screen_contains_finds_scrolled_off_line() {
     let env = TmuxTestEnv::new();
-    let create = env.run(&[
-        "session",
-        "create-session",
-        "--command",
-        "sh -c 'echo EARLY_SCROLL_MARKER; seq 1 100; echo AFTER_100; sleep 30'",
-    ]);
-    assert!(create.status.success());
-    let id = parse_json(&create.stdout)["SessionId"]
-        .as_str()
-        .expect("SessionId")
-        .to_string();
+    let id = env.create("sh -c 'echo EARLY_SCROLL_MARKER; seq 1 100; echo AFTER_100; sleep 30'");
 
-    let wait_after = env.run(&[
-        "session",
-        "wait-for-screen",
-        "--session-id",
-        &id,
-        "--contains",
-        "AFTER_100",
-        "--timeout-ms",
-        "5000",
-    ]);
-    assert!(wait_after.status.success());
+    assert_success(
+        &wait_contains(&env, &id, "AFTER_100", "5000"),
+        "wait AFTER_100",
+    );
 
-    let wait_early = env.run(&[
-        "session",
-        "wait-for-screen",
-        "--session-id",
-        &id,
-        "--contains",
-        "EARLY_SCROLL_MARKER",
-        "--timeout-ms",
-        "2000",
-    ]);
-    assert!(
-        wait_early.status.success(),
-        "scrolled-off line should still match --contains: {}",
-        String::from_utf8_lossy(&wait_early.stderr)
+    let wait_early = wait_contains(&env, &id, "EARLY_SCROLL_MARKER", "2000");
+    let screen = screen_of(&wait_early);
+    assert_output(
+        &wait_early,
+        !screen.contains("EARLY_SCROLL_MARKER") && screen.contains("AFTER_100"),
+        "Screen should be the visible screen of the matching capture",
     );
 }
 
 #[test]
 fn wait_for_screen_idle_ms_succeeds_on_static_prompt() {
     let env = TmuxTestEnv::new();
-    let create = env.run(&[
-        "session",
-        "create-session",
-        "--command",
-        "sh -c 'echo STATIC_PROMPT; sleep 30'",
-    ]);
-    assert!(create.status.success());
-    let id = parse_json(&create.stdout)["SessionId"]
-        .as_str()
-        .expect("SessionId")
-        .to_string();
+    let id = env.create("sh -c 'echo STATIC_PROMPT; sleep 30'");
 
     let wait = env.run(&[
         "session",
@@ -779,11 +497,7 @@ fn wait_for_screen_idle_ms_succeeds_on_static_prompt() {
         "--timeout-ms",
         "5000",
     ]);
-    assert!(
-        wait.status.success(),
-        "wait-for-screen --idle-ms failed: {}",
-        String::from_utf8_lossy(&wait.stderr)
-    );
+    assert_success(&wait, "wait --contains --idle-ms");
 
     let wait_idle_only = env.run(&[
         "session",
@@ -795,29 +509,14 @@ fn wait_for_screen_idle_ms_succeeds_on_static_prompt() {
         "--timeout-ms",
         "5000",
     ]);
-    assert!(
-        wait_idle_only.status.success(),
-        "wait-for-screen --idle-ms only failed: {}",
-        String::from_utf8_lossy(&wait_idle_only.stderr)
-    );
+    assert_success(&wait_idle_only, "wait --idle-ms");
 }
 
 #[test]
 fn wait_for_screen_without_conditions_exits_252() {
     let env = TmuxTestEnv::new();
-    let create = env.run(&["session", "create-session", "--command", "sleep 30"]);
-    assert!(create.status.success());
-    let id = parse_json(&create.stdout)["SessionId"]
-        .as_str()
-        .expect("SessionId")
-        .to_string();
+    let id = env.create("sleep 30");
 
     let output = env.run(&["session", "wait-for-screen", "--session-id", &id]);
-    assert_eq!(
-        output.status.code(),
-        Some(252),
-        "expected exit 252 when neither --contains nor --idle-ms is given, got {:?}, stderr: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_exit(&output, 252, "wait-for-screen without conditions");
 }

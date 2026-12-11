@@ -143,3 +143,178 @@ fn missing_tmux_in_path_exits_254_with_install_hint() {
         "expected stderr to mention 'tmux not found', got: {stderr}"
     );
 }
+
+#[test]
+fn invalid_session_ids_exit_252_without_affecting_live_session() {
+    let env = TmuxTestEnv::new();
+    let create = env.run(&["session", "create-session", "--command", "sleep 30"]);
+    assert!(
+        create.status.success(),
+        "create-session failed: {}",
+        String::from_utf8_lossy(&create.stderr)
+    );
+    let live_id = parse_json(&create.stdout)["SessionId"]
+        .as_str()
+        .expect("SessionId")
+        .to_string();
+
+    let prefix = live_id[..4].to_string();
+    let uppercase = live_id.to_uppercase();
+    let too_long = format!("{live_id}0");
+    let invalid_ids = ["", prefix.as_str(), uppercase.as_str(), too_long.as_str()];
+
+    for bad_id in invalid_ids {
+        for args in [
+            vec!["session", "get-screen", "--session-id", bad_id],
+            vec![
+                "session",
+                "send-keys",
+                "--session-id",
+                bad_id,
+                "--keys",
+                "a",
+            ],
+            vec!["session", "delete-session", "--session-id", bad_id],
+        ] {
+            let output = env.run(&args);
+            assert_eq!(
+                output.status.code(),
+                Some(252),
+                "expected exit 252 for args {args:?}, got {:?}, stderr: {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("--session-id"),
+                "expected stderr to mention --session-id for {args:?}, got: {stderr}"
+            );
+        }
+    }
+
+    let check_live = env.run(&["session", "get-screen", "--session-id", &live_id]);
+    assert!(
+        check_live.status.success(),
+        "live session should still exist: {}",
+        String::from_utf8_lossy(&check_live.stderr)
+    );
+}
+
+#[test]
+fn delete_nonexistent_valid_session_id_exits_254() {
+    let env = TmuxTestEnv::new();
+    let create = env.run(&["session", "create-session", "--command", "sleep 30"]);
+    assert!(create.status.success());
+    let live_id = parse_json(&create.stdout)["SessionId"]
+        .as_str()
+        .expect("SessionId")
+        .to_string();
+
+    let missing_id = if live_id == "00000000" {
+        "ffffffff"
+    } else {
+        "00000000"
+    };
+    let output = env.run(&["session", "delete-session", "--session-id", missing_id]);
+    assert_eq!(
+        output.status.code(),
+        Some(254),
+        "expected exit 254, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn parallel_create_session_and_list_sessions() {
+    let env = TmuxTestEnv::new();
+    let mut ids = std::collections::BTreeSet::new();
+
+    let results: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..16)
+            .map(|_| s.spawn(|| env.run(&["session", "create-session", "--command", "sleep 30"])))
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    for output in results {
+        assert!(
+            output.status.success(),
+            "parallel create-session failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let id = parse_json(&output.stdout)["SessionId"]
+            .as_str()
+            .expect("SessionId")
+            .to_string();
+        assert!(ids.insert(id), "duplicate SessionId returned");
+    }
+    assert_eq!(ids.len(), 16);
+
+    let list = env.run(&["session", "list-sessions"]);
+    assert!(
+        list.status.success(),
+        "list-sessions failed: {}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let listed: std::collections::BTreeSet<String> = parse_json(&list.stdout)["Sessions"]
+        .as_array()
+        .expect("Sessions array")
+        .iter()
+        .map(|s| s["SessionId"].as_str().expect("SessionId").to_string())
+        .collect();
+    assert_eq!(listed, ids);
+}
+
+#[test]
+fn list_sessions_round_trips_command_with_tab_and_newline() {
+    let env = TmuxTestEnv::new();
+    let cmd = "sh -c 'true\t# tab\nsleep 30'";
+    let create = env.run(&["session", "create-session", "--command", cmd]);
+    assert!(
+        create.status.success(),
+        "create-session failed: {}",
+        String::from_utf8_lossy(&create.stderr)
+    );
+    let id = parse_json(&create.stdout)["SessionId"]
+        .as_str()
+        .expect("SessionId")
+        .to_string();
+
+    let list = env.run(&["session", "list-sessions"]);
+    assert!(
+        list.status.success(),
+        "list-sessions failed: {}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let sessions = parse_json(&list.stdout)["Sessions"]
+        .as_array()
+        .expect("Sessions array")
+        .clone();
+    let entry = sessions
+        .iter()
+        .find(|s| s["SessionId"].as_str() == Some(id.as_str()))
+        .expect("created session should be listed");
+    assert_eq!(entry["Command"].as_str(), Some(cmd));
+}
+
+#[test]
+fn home_config_tuiw_dir_is_never_created() {
+    let env = TmuxTestEnv::new();
+    let create = env.run(&["session", "create-session", "--command", "sleep 30"]);
+    assert!(create.status.success());
+    let id = parse_json(&create.stdout)["SessionId"]
+        .as_str()
+        .expect("SessionId")
+        .to_string();
+
+    let list = env.run(&["session", "list-sessions"]);
+    assert!(list.status.success());
+
+    let delete = env.run(&["session", "delete-session", "--session-id", &id]);
+    assert!(delete.status.success());
+
+    assert!(
+        !env.home_dir().join(".config").join("tuiw").exists(),
+        "$HOME/.config/tuiw should never be created"
+    );
+}

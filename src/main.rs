@@ -1,6 +1,5 @@
 mod client;
 mod grammar;
-mod store;
 mod tmux;
 mod types;
 

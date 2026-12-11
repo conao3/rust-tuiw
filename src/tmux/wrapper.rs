@@ -2,6 +2,8 @@ use anyhow::{Context, Result};
 use std::process::Command;
 
 pub const TMUX_NOT_FOUND_MESSAGE: &str = "tmux not found in PATH; install tmux (apt install tmux, brew install tmux, or nix profile install nixpkgs#tmux)";
+pub const OPTION_COMMAND: &str = "@tuiw_command";
+pub const OPTION_CWD: &str = "@tuiw_cwd";
 
 pub fn ensure_tmux_available() -> Result<()> {
     let found = std::env::var_os("PATH").is_some_and(|path_var| {
@@ -35,6 +37,14 @@ fn to_tmux_session_name(session_id: &str) -> String {
     format!("tuiw-{}", session_id)
 }
 
+fn to_exact_session_target(session_id: &str) -> String {
+    format!("={}", to_tmux_session_name(session_id))
+}
+
+fn to_exact_pane_target(session_id: &str) -> String {
+    format!("={}:", to_tmux_session_name(session_id))
+}
+
 pub fn create_session(session_id: &str, command: &str, cwd: &str) -> Result<()> {
     let name = to_tmux_session_name(session_id);
     let output = Command::new("tmux")
@@ -50,6 +60,48 @@ pub fn create_session(session_id: &str, command: &str, cwd: &str) -> Result<()> 
     Ok(())
 }
 
+pub fn set_session_option(session_id: &str, name: &str, value: &str) -> Result<()> {
+    let target = to_exact_pane_target(session_id);
+    let output = Command::new("tmux")
+        .args(["set-option", "-t", &target, "--", name, value])
+        .output()
+        .context("failed to execute tmux set-option")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("tmux set-option failed: {}", stderr);
+    }
+
+    Ok(())
+}
+
+pub fn get_session_option(session_id: &str, name: &str) -> Result<Option<String>> {
+    let target = to_exact_pane_target(session_id);
+    let output = Command::new("tmux")
+        .args(["show-options", "-t", &target, "-v", name])
+        .output()
+        .context("failed to execute tmux show-options")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("can't find session")
+            || stderr.contains("no such session")
+            || stderr.contains("no server running")
+        {
+            return Ok(None);
+        }
+        if stderr.contains("invalid option") || stderr.contains("unknown option") {
+            return Ok(Some(String::new()));
+        }
+        anyhow::bail!("tmux show-options failed: {}", stderr);
+    }
+
+    let stdout = String::from_utf8(output.stdout)
+        .context("failed to parse tmux show-options output as UTF-8")?;
+    let value = stdout.strip_suffix('\n').unwrap_or(&stdout);
+    Ok(Some(value.to_string()))
+}
+
 pub fn send_keys(session_id: &str, keys: &str) -> Result<()> {
     send_input(session_id, keys, false)
 }
@@ -59,7 +111,7 @@ pub fn send_text(session_id: &str, text: &str) -> Result<()> {
 }
 
 fn send_input(session_id: &str, input: &str, literal: bool) -> Result<()> {
-    let target = format!("={}:", to_tmux_session_name(session_id));
+    let target = to_exact_pane_target(session_id);
     let mut command = Command::new("tmux");
     command.args(["send-keys", "-t", &target]);
     if literal {
@@ -84,8 +136,8 @@ fn send_input(session_id: &str, input: &str, literal: bool) -> Result<()> {
 }
 
 pub fn capture_pane_with_color(session_id: &str, with_color: bool) -> Result<String> {
-    let session = to_tmux_session_name(session_id);
-    let mut args = vec!["capture-pane", "-t", &session, "-p"];
+    let target = to_exact_pane_target(session_id);
+    let mut args = vec!["capture-pane", "-t", &target, "-p"];
     if with_color {
         args.push("-e");
     }
@@ -107,9 +159,9 @@ pub fn capture_pane_with_color(session_id: &str, with_color: bool) -> Result<Str
 }
 
 pub fn kill_session(session_id: &str) -> Result<()> {
-    let session = to_tmux_session_name(session_id);
+    let target = to_exact_session_target(session_id);
     let output = Command::new("tmux")
-        .args(["kill-session", "-t", &session])
+        .args(["kill-session", "-t", &target])
         .output()
         .context("failed to execute tmux kill-session")?;
 
@@ -122,9 +174,9 @@ pub fn kill_session(session_id: &str) -> Result<()> {
 }
 
 pub fn session_exists(session_id: &str) -> Result<bool> {
-    let session = to_tmux_session_name(session_id);
+    let target = to_exact_session_target(session_id);
     let output = Command::new("tmux")
-        .args(["has-session", "-t", &session])
+        .args(["has-session", "-t", &target])
         .output()
         .context("failed to execute tmux has-session")?;
 

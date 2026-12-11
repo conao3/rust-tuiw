@@ -206,8 +206,7 @@ tuiw is a simple CLI wrapper around tmux. Each tuiw session corresponds to a tmu
 
 - Session IDs are 8-character hexadecimal strings (derived from UUID)
 - tmux session names follow the pattern `tuiw-{session_id}`
-- Session metadata (command, cwd) is stored in `~/.config/tuiw/session.json`
-- Stale sessions (where tmux session no longer exists) are automatically cleaned up when running `session create-session` or `session list-sessions`
+- Session metadata (command, cwd) is stored in the tmux session options `@tuiw_command` and `@tuiw_cwd`
 - Sessions persist until explicitly closed or tmux server is stopped
 - Multiple TUI applications can run simultaneously in separate sessions
 

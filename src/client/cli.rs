@@ -1,7 +1,6 @@
 use crate::grammar::{CliError, GlobalArgs, emit, parse_string};
-use crate::store;
 use crate::tmux::wrapper;
-use crate::types::SessionId;
+use crate::types::{SessionId, is_valid_session_id};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
@@ -124,6 +123,16 @@ fn required<T>(value: Option<T>, name: &str) -> Result<T, CliError> {
     value.ok_or_else(|| CliError::Param(format!("--{name} is required")))
 }
 
+fn validated_session_id(value: Option<String>) -> Result<String, CliError> {
+    let session_id = required(value, "session-id")?;
+    if !is_valid_session_id(&session_id) {
+        return Err(CliError::Param(format!(
+            "--session-id must be 8 lowercase hex characters (0-9, a-f), got: {session_id:?}"
+        )));
+    }
+    Ok(session_id)
+}
+
 fn target(err: anyhow::Error) -> CliError {
     CliError::Target(format!("{err:#}"))
 }
@@ -152,9 +161,10 @@ pub fn run_client(cli: Cli) -> Result<(), CliError> {
             let session_id = SessionId::new();
 
             wrapper::create_session(&session_id.0, &command, &cwd_str).map_err(target)?;
-            store::add_session(session_id.0.clone(), command, cwd_str)
-                .map_err(|err| CliError::Other(format!("{err:#}")))?;
-            store::cleanup_stale_sessions().map_err(target)?;
+            wrapper::set_session_option(&session_id.0, wrapper::OPTION_COMMAND, &command)
+                .map_err(target)?;
+            wrapper::set_session_option(&session_id.0, wrapper::OPTION_CWD, &cwd_str)
+                .map_err(target)?;
             print_output(
                 &global,
                 &CreateSessionOutput {
@@ -163,7 +173,7 @@ pub fn run_client(cli: Cli) -> Result<(), CliError> {
             )
         }
         SessionCommand::SendKeys(args) => {
-            let session_id = required(args.session_id, "session-id")?;
+            let session_id = validated_session_id(args.session_id)?;
             if let Some(text) = args.text {
                 wrapper::send_text(&session_id, &text).map_err(target)?;
             } else {
@@ -178,38 +188,40 @@ pub fn run_client(cli: Cli) -> Result<(), CliError> {
         }
         SessionCommand::ListSessions(_) => {
             let session_ids = wrapper::list_sessions().map_err(target)?;
-            let session_store =
-                store::load_store().map_err(|err| CliError::Other(format!("{err:#}")))?;
-            let sessions = session_ids
-                .into_iter()
-                .map(|session_id| match session_store.sessions.get(&session_id) {
-                    Some(info) => SessionSummary {
-                        command: info.command.clone(),
-                        cwd: info.cwd.clone(),
-                        session_id,
-                    },
-                    None => SessionSummary {
-                        session_id,
-                        ..SessionSummary::default()
-                    },
-                })
-                .collect();
+            let mut sessions = Vec::with_capacity(session_ids.len());
+            for session_id in session_ids {
+                let Some(command) =
+                    wrapper::get_session_option(&session_id, wrapper::OPTION_COMMAND)
+                        .map_err(target)?
+                else {
+                    continue;
+                };
+                let Some(cwd) = wrapper::get_session_option(&session_id, wrapper::OPTION_CWD)
+                    .map_err(target)?
+                else {
+                    continue;
+                };
+                sessions.push(SessionSummary {
+                    session_id,
+                    command,
+                    cwd,
+                });
+            }
             print_output(&global, &ListSessionsOutput { sessions })
         }
         SessionCommand::GetScreen(args) => {
-            let session_id = required(args.session_id, "session-id")?;
+            let session_id = validated_session_id(args.session_id)?;
             let screen =
                 wrapper::capture_pane_with_color(&session_id, !args.no_color).map_err(target)?;
             print_output(&global, &GetScreenOutput { session_id, screen })
         }
         SessionCommand::DeleteSession(args) => {
-            let session_id = required(args.session_id, "session-id")?;
+            let session_id = validated_session_id(args.session_id)?;
             let exists = wrapper::session_exists(&session_id).map_err(target)?;
             if !exists {
                 return Err(CliError::Target(format!("session not found: {session_id}")));
             }
             wrapper::kill_session(&session_id).map_err(target)?;
-            store::cleanup_stale_sessions().map_err(target)?;
             Ok(())
         }
     }

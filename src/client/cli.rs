@@ -134,7 +134,8 @@ fn print_output<T: Serialize>(global: &GlobalArgs, output: &T) -> Result<(), Cli
     Ok(())
 }
 
-pub async fn run_client(cli: Cli) -> Result<(), CliError> {
+pub fn run_client(cli: Cli) -> Result<(), CliError> {
+    wrapper::ensure_tmux_available().map_err(target)?;
     let global = cli.global;
     let Command::Session(command) = cli.command;
     match command {
@@ -150,12 +151,10 @@ pub async fn run_client(cli: Cli) -> Result<(), CliError> {
 
             let session_id = SessionId::new();
 
-            wrapper::create_session(&session_id.0, &command, &cwd_str)
-                .await
-                .map_err(target)?;
+            wrapper::create_session(&session_id.0, &command, &cwd_str).map_err(target)?;
             store::add_session(session_id.0.clone(), command, cwd_str)
                 .map_err(|err| CliError::Other(format!("{err:#}")))?;
-            store::cleanup_stale_sessions().await.map_err(target)?;
+            store::cleanup_stale_sessions().map_err(target)?;
             print_output(
                 &global,
                 &CreateSessionOutput {
@@ -166,25 +165,19 @@ pub async fn run_client(cli: Cli) -> Result<(), CliError> {
         SessionCommand::SendKeys(args) => {
             let session_id = required(args.session_id, "session-id")?;
             if let Some(text) = args.text {
-                wrapper::send_text(&session_id, &text)
-                    .await
-                    .map_err(target)?;
+                wrapper::send_text(&session_id, &text).map_err(target)?;
             } else {
                 for key in required(args.keys, "keys or --text")? {
-                    wrapper::send_keys(&session_id, &key)
-                        .await
-                        .map_err(target)?;
+                    wrapper::send_keys(&session_id, &key).map_err(target)?;
                 }
             }
             if !args.no_newline {
-                wrapper::send_keys(&session_id, "Enter")
-                    .await
-                    .map_err(target)?;
+                wrapper::send_keys(&session_id, "Enter").map_err(target)?;
             }
             Ok(())
         }
         SessionCommand::ListSessions(_) => {
-            let session_ids = wrapper::list_sessions().await.map_err(target)?;
+            let session_ids = wrapper::list_sessions().map_err(target)?;
             let session_store =
                 store::load_store().map_err(|err| CliError::Other(format!("{err:#}")))?;
             let sessions = session_ids
@@ -205,19 +198,18 @@ pub async fn run_client(cli: Cli) -> Result<(), CliError> {
         }
         SessionCommand::GetScreen(args) => {
             let session_id = required(args.session_id, "session-id")?;
-            let screen = wrapper::capture_pane_with_color(&session_id, !args.no_color)
-                .await
-                .map_err(target)?;
+            let screen =
+                wrapper::capture_pane_with_color(&session_id, !args.no_color).map_err(target)?;
             print_output(&global, &GetScreenOutput { session_id, screen })
         }
         SessionCommand::DeleteSession(args) => {
             let session_id = required(args.session_id, "session-id")?;
-            let exists = wrapper::session_exists(&session_id).await.map_err(target)?;
+            let exists = wrapper::session_exists(&session_id).map_err(target)?;
             if !exists {
                 return Err(CliError::Target(format!("session not found: {session_id}")));
             }
-            wrapper::kill_session(&session_id).await.map_err(target)?;
-            store::cleanup_stale_sessions().await.map_err(target)?;
+            wrapper::kill_session(&session_id).map_err(target)?;
+            store::cleanup_stale_sessions().map_err(target)?;
             Ok(())
         }
     }

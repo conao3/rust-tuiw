@@ -8,9 +8,7 @@ use client::cli::Cli;
 use grammar::CliError;
 
 fn execute(cli: Cli) -> Result<(), CliError> {
-    let runtime = tokio::runtime::Runtime::new()
-        .map_err(|err| CliError::Other(format!("failed to start tokio runtime: {err}")))?;
-    runtime.block_on(client::cli::run_client(cli))
+    client::cli::run_client(cli)
 }
 
 fn main() {

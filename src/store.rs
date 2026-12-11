@@ -41,8 +41,8 @@ pub fn add_session(id: String, command: String, cwd: String) -> Result<()> {
     Ok(())
 }
 
-pub async fn cleanup_stale_sessions() -> Result<()> {
-    let active_sessions = wrapper::list_sessions().await?;
+pub fn cleanup_stale_sessions() -> Result<()> {
+    let active_sessions = wrapper::list_sessions()?;
     let mut store = load_store()?;
 
     store.sessions.retain(|id, _| active_sessions.contains(id));

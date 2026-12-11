@@ -231,7 +231,6 @@ Since rust-tuiw works with any TUI application, it enables automation for:
 ## Technology Stack
 
 - **Language**: Rust (edition 2024)
-- **Async Runtime**: tokio (minimal features)
 - **CLI Parsing**: clap (AWS CLI grammar)
 - **Process Management**: tmux
 

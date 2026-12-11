@@ -38,6 +38,10 @@ pub enum SessionCommand {
     /// Capture the current screen of a session
     GetScreen(GetScreenArgs),
     /// Wait until the session screen matches a condition
+    ///
+    /// On success, prints `SessionId` and `Screen`: the visible screen, with colors
+    /// stripped, from the same capture that satisfied the conditions. Exits 254 on
+    /// timeout or when the session ends, and prints the last captured screen to stderr.
     WaitForScreen(WaitForScreenArgs),
     /// Kill a session
     DeleteSession(DeleteSessionArgs),
@@ -105,9 +109,19 @@ pub struct WaitForScreenArgs {
     /// Session ID printed by create-session
     #[arg(long, value_name = "STRING", value_parser = parse_string)]
     pub session_id: Option<String>,
-    /// Wait until this literal substring appears in the scrollback or visible screen
+    /// Wait until the scrollback plus the visible screen (wrapped lines joined, colors
+    /// stripped) contains this literal substring. True at once when it is already there:
+    /// the echoed command line and earlier output count (see --only-new)
     #[arg(long, value_name = "STRING", allow_hyphen_values = true)]
     pub contains: Option<String>,
+    /// With --contains, wait until the text appears after this call started: succeed when
+    /// a capture holds more occurrences than the lowest count seen since the start. Use it
+    /// to send a command and then wait for its output
+    #[arg(long, overrides_with = "no_only_new")]
+    pub only_new: bool,
+    /// --contains also matches text that was already there (default)
+    #[arg(long, overrides_with = "only_new")]
+    pub no_only_new: bool,
     /// Wait until the visible screen stays unchanged for this many milliseconds
     #[arg(long, value_name = "INTEGER")]
     pub idle_ms: Option<u64>,
@@ -180,6 +194,101 @@ const WAIT_DEFAULT_TIMEOUT_MS: u64 = 10_000;
 
 fn immediate_exit_error(command: &str) -> CliError {
     CliError::Target(format!("command exited immediately: {command}"))
+}
+
+/// Tracks `--contains` with `--only-new`: the lowest occurrence count seen so far.
+#[derive(Debug, Default)]
+struct NewTextTracker {
+    lowest: Option<usize>,
+}
+
+impl NewTextTracker {
+    fn observe(&mut self, count: usize) -> bool {
+        match self.lowest {
+            Some(lowest) if count > lowest => true,
+            Some(lowest) => {
+                self.lowest = Some(lowest.min(count));
+                false
+            }
+            None => {
+                self.lowest = Some(count);
+                false
+            }
+        }
+    }
+}
+
+fn wait_for_screen(global: &GlobalArgs, args: WaitForScreenArgs) -> Result<(), CliError> {
+    let session_id = validated_session_id(args.session_id)?;
+    if args.contains.is_none() && args.idle_ms.is_none() {
+        return Err(CliError::Param(
+            "at least one of --contains or --idle-ms is required".to_string(),
+        ));
+    }
+    if args.only_new && args.contains.is_none() {
+        return Err(CliError::Param(
+            "--only-new requires --contains".to_string(),
+        ));
+    }
+    let timeout = Duration::from_millis(args.timeout_ms.unwrap_or(WAIT_DEFAULT_TIMEOUT_MS));
+    let start = Instant::now();
+    let mut last_visible: Option<String> = None;
+    let mut unchanged_since: Option<Instant> = None;
+    let mut new_text = NewTextTracker::default();
+
+    loop {
+        let capture = match wrapper::capture_for_wait(&session_id) {
+            Ok(capture) => capture,
+            Err(wrapper::WaitCaptureError::SessionGone) => {
+                return Err(match last_visible {
+                    None => CliError::Target(format!("session not found: {session_id}")),
+                    Some(screen) => CliError::Target(format!(
+                        "wait-for-screen stopped because session {session_id} ended\n{screen}"
+                    )),
+                });
+            }
+            Err(wrapper::WaitCaptureError::Other(err)) => return Err(target(err)),
+        };
+
+        if last_visible.as_deref() != Some(capture.visible.as_str()) {
+            last_visible = Some(capture.visible.clone());
+            unchanged_since = Some(Instant::now());
+        }
+
+        let idle_ok = match args.idle_ms {
+            None => true,
+            Some(ms) => unchanged_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(ms)),
+        };
+
+        let contains_ok = match args.contains.as_deref() {
+            None => true,
+            Some(needle) if args.only_new => {
+                new_text.observe(capture.joined.matches(needle).count())
+            }
+            Some(needle) => capture.joined.contains(needle),
+        };
+
+        if idle_ok && contains_ok {
+            return print_output(
+                global,
+                &GetScreenOutput {
+                    session_id,
+                    screen: capture.visible,
+                },
+            );
+        }
+
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
+            return Err(CliError::Target(format!(
+                "wait-for-screen timed out after {} ms\n{}",
+                timeout.as_millis(),
+                capture.visible
+            )));
+        }
+
+        std::thread::sleep(WAIT_POLL_INTERVAL.min(timeout - elapsed));
+    }
 }
 
 pub fn run_client(cli: Cli) -> Result<(), CliError> {
@@ -276,79 +385,7 @@ pub fn run_client(cli: Cli) -> Result<(), CliError> {
             .map_err(target)?;
             print_output(&global, &GetScreenOutput { session_id, screen })
         }
-        SessionCommand::WaitForScreen(args) => {
-            let session_id = validated_session_id(args.session_id)?;
-            if args.contains.is_none() && args.idle_ms.is_none() {
-                return Err(CliError::Param(
-                    "at least one of --contains or --idle-ms is required".to_string(),
-                ));
-            }
-            let timeout = Duration::from_millis(args.timeout_ms.unwrap_or(WAIT_DEFAULT_TIMEOUT_MS));
-            let start = Instant::now();
-            let mut last_visible: Option<String> = None;
-            let mut unchanged_since: Option<Instant> = None;
-
-            loop {
-                let visible = wrapper::capture_pane(
-                    &session_id,
-                    CaptureOptions {
-                        with_color: false,
-                        history: false,
-                        join_lines: false,
-                    },
-                )
-                .map_err(target)?;
-
-                if last_visible.as_deref() != Some(visible.as_str()) {
-                    last_visible = Some(visible.clone());
-                    unchanged_since = Some(Instant::now());
-                }
-
-                let idle_ok = match args.idle_ms {
-                    None => true,
-                    Some(ms) => {
-                        unchanged_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(ms))
-                    }
-                };
-
-                let contains_ok = match args.contains.as_deref() {
-                    None => true,
-                    Some(needle) => {
-                        let full = wrapper::capture_pane(
-                            &session_id,
-                            CaptureOptions {
-                                with_color: false,
-                                history: true,
-                                join_lines: false,
-                            },
-                        )
-                        .map_err(target)?;
-                        full.contains(needle)
-                    }
-                };
-
-                if idle_ok && contains_ok {
-                    return print_output(
-                        &global,
-                        &GetScreenOutput {
-                            session_id,
-                            screen: visible,
-                        },
-                    );
-                }
-
-                let elapsed = start.elapsed();
-                if elapsed >= timeout {
-                    return Err(CliError::Target(format!(
-                        "wait-for-screen timed out after {} ms\n{}",
-                        timeout.as_millis(),
-                        visible
-                    )));
-                }
-
-                std::thread::sleep(WAIT_POLL_INTERVAL.min(timeout - elapsed));
-            }
-        }
+        SessionCommand::WaitForScreen(args) => wait_for_screen(&global, args),
         SessionCommand::DeleteSession(args) => {
             let session_id = validated_session_id(args.session_id)?;
             let exists = wrapper::session_exists(&session_id).map_err(target)?;
@@ -556,5 +593,67 @@ mod tests {
         assert_eq!(args.contains.as_deref(), Some("--ready"));
         assert_eq!(args.idle_ms, Some(200));
         assert_eq!(args.timeout_ms, Some(5000));
+        assert!(!args.only_new);
+    }
+
+    #[test]
+    fn wait_for_screen_only_new_paired_flags() {
+        let base = ["session", "wait-for-screen", "--session-id", "2a638ef5"];
+        let parse_only_new = |extra: &[&str]| {
+            let args: Vec<&str> = base.iter().chain(extra).copied().collect();
+            let Command::Session(SessionCommand::WaitForScreen(args)) = run(&args).command else {
+                panic!("unexpected command");
+            };
+            args.only_new
+        };
+        assert!(!parse_only_new(&["--contains", "x"]));
+        assert!(parse_only_new(&["--contains", "x", "--only-new"]));
+        assert!(!parse_only_new(&[
+            "--contains",
+            "x",
+            "--only-new",
+            "--no-only-new"
+        ]));
+        assert!(parse_only_new(&[
+            "--contains",
+            "x",
+            "--no-only-new",
+            "--only-new"
+        ]));
+    }
+
+    #[test]
+    fn only_new_without_contains_is_a_parameter_error() {
+        let cli = run(&[
+            "session",
+            "wait-for-screen",
+            "--session-id",
+            "2a638ef5",
+            "--idle-ms",
+            "10",
+            "--only-new",
+        ]);
+        let Command::Session(SessionCommand::WaitForScreen(args)) = cli.command else {
+            panic!("unexpected command");
+        };
+        let global = cli.global;
+        assert!(matches!(
+            wait_for_screen(&global, args),
+            Err(CliError::Param(message)) if message.contains("--only-new")
+        ));
+    }
+
+    #[test]
+    fn new_text_tracker_compares_with_the_lowest_count() {
+        let mut tracker = NewTextTracker::default();
+        assert!(!tracker.observe(2));
+        assert!(!tracker.observe(2));
+        assert!(!tracker.observe(0));
+        assert!(!tracker.observe(0));
+        assert!(tracker.observe(1));
+
+        let mut tracker = NewTextTracker::default();
+        assert!(!tracker.observe(1));
+        assert!(tracker.observe(2));
     }
 }

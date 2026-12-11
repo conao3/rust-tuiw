@@ -60,8 +60,13 @@ pub fn create_session(session_id: &str, command: &str, cwd: &str) -> Result<()> 
     Ok(())
 }
 
+/// tmux could not resolve the target because the session, or its last pane, is gone.
+/// `no current target` and `can't find pane` appear while a session is torn down.
 fn is_missing_session_stderr(stderr: &str) -> bool {
     stderr.contains("can't find session")
+        || stderr.contains("can't find window")
+        || stderr.contains("can't find pane")
+        || stderr.contains("no current target")
         || stderr.contains("no such session")
         || stderr.contains("no server running")
         || stderr.contains("server exited unexpectedly")
@@ -182,6 +187,70 @@ pub fn capture_pane(session_id: &str, options: CaptureOptions) -> Result<String>
     Ok(stdout)
 }
 
+/// One consistent snapshot of a pane for `wait-for-screen`.
+#[derive(Debug, Clone)]
+pub struct WaitCapture {
+    /// The visible screen, colors stripped, wrapped lines kept split (as `get-screen --no-color`).
+    pub visible: String,
+    /// Scrollback plus visible screen, colors stripped, wrapped lines joined.
+    pub joined: String,
+}
+
+#[derive(Debug)]
+pub enum WaitCaptureError {
+    /// The session (or the whole server) no longer exists.
+    SessionGone,
+    Other(anyhow::Error),
+}
+
+/// Captures the visible screen and the joined scrollback in one tmux command
+/// sequence. tmux runs the commands of one sequence back to back without reading
+/// pane output in between, so both parts describe the same pane state.
+pub fn capture_for_wait(session_id: &str) -> std::result::Result<WaitCapture, WaitCaptureError> {
+    let target = to_exact_pane_target(session_id);
+    let separator = format!("tuiw-capture-separator-{}", uuid::Uuid::new_v4().simple());
+    let output = Command::new("tmux")
+        .args(["capture-pane", "-p", "-t", &target, ";"])
+        .args(["display-message", "-p", "-t", &target, &separator, ";"])
+        .args(["capture-pane", "-p", "-t", &target, "-S", "-", "-J"])
+        .output()
+        .context("failed to execute tmux capture-pane")
+        .map_err(WaitCaptureError::Other)?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if is_missing_session_stderr(&stderr) {
+            return Err(WaitCaptureError::SessionGone);
+        }
+        return Err(WaitCaptureError::Other(anyhow::anyhow!(
+            "tmux capture-pane failed: {}",
+            stderr
+        )));
+    }
+
+    let stdout = String::from_utf8(output.stdout)
+        .context("failed to parse tmux capture-pane output as UTF-8")
+        .map_err(WaitCaptureError::Other)?;
+    let (visible, joined) = split_wait_capture(&stdout, &separator).ok_or_else(|| {
+        WaitCaptureError::Other(anyhow::anyhow!(
+            "tmux capture-pane output has no separator line"
+        ))
+    })?;
+    Ok(WaitCapture {
+        visible: visible.to_string(),
+        joined: joined.to_string(),
+    })
+}
+
+fn split_wait_capture<'a>(stdout: &'a str, separator: &str) -> Option<(&'a str, &'a str)> {
+    let line = format!("{separator}\n");
+    if let Some(joined) = stdout.strip_prefix(line.as_str()) {
+        return Some(("", joined));
+    }
+    let (visible, joined) = stdout.split_once(&format!("\n{line}"))?;
+    Some((&stdout[..visible.len() + 1], joined))
+}
+
 pub fn kill_session(session_id: &str) -> Result<()> {
     let target = to_exact_session_target(session_id);
     let output = Command::new("tmux")
@@ -231,4 +300,19 @@ pub fn list_sessions() -> Result<Vec<String>> {
         .collect();
 
     Ok(session_ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_wait_capture_at_separator_line() {
+        assert_eq!(
+            split_wait_capture("a\nb\nSEP\nc\nd\n", "SEP"),
+            Some(("a\nb\n", "c\nd\n"))
+        );
+        assert_eq!(split_wait_capture("SEP\nc\n", "SEP"), Some(("", "c\n")));
+        assert_eq!(split_wait_capture("xSEP\nc\n", "SEP"), None);
+    }
 }

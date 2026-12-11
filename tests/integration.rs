@@ -69,6 +69,10 @@ fn wait_contains(env: &TmuxTestEnv, id: &str, needle: &str, timeout_ms: &str) ->
     ])
 }
 
+fn has_line(screen: &str, line: &str) -> bool {
+    screen.lines().any(|l| l.trim_end() == line)
+}
+
 #[test]
 fn tmux_session_lifecycle() {
     let env = TmuxTestEnv::new();
@@ -433,6 +437,23 @@ fn wait_for_screen_contains_and_followup_send_keys() {
 }
 
 #[test]
+fn wait_for_screen_success_screen_comes_from_the_matching_capture() {
+    let env = TmuxTestEnv::new();
+    // Clear screen and history (ESC [3J) every 10 ms and alternate two screens.
+    let id = env.create(
+        r#"sh -c 'c="\033[H\033[2J\033[3J"; while :; do printf "${c}FLASHNEEDLE\n"; sleep 0.01; printf "${c}OTHER\n"; sleep 0.01; done'"#,
+    );
+    for i in 0..20 {
+        let wait = wait_contains(&env, &id, "FLASHNEEDLE", "10000");
+        assert_output(
+            &wait,
+            screen_of(&wait).contains("FLASHNEEDLE"),
+            &format!("run {i}: Screen should contain the matched text"),
+        );
+    }
+}
+
+#[test]
 fn wait_for_screen_timeout_exits_254_with_screen_on_stderr() {
     let env = TmuxTestEnv::new();
     let id = env.create("sh -c 'echo VISIBLE_MARKER; sleep 30'");
@@ -481,6 +502,126 @@ fn wait_for_screen_contains_finds_scrolled_off_line() {
 }
 
 #[test]
+fn wait_for_screen_contains_finds_text_split_by_a_soft_wrap() {
+    let env = TmuxTestEnv::new();
+    let id = env.create(r#"sh -c 'printf "%078dSPLITNEEDLE\n" 0; echo PRINTED; sleep 30'"#);
+
+    let wait = wait_contains(&env, &id, "SPLITNEEDLE", "5000");
+    assert_success(&wait, "wait for a wrapped needle");
+
+    let visible = env.run(&["session", "get-screen", "--session-id", &id, "--no-color"]);
+    assert_output(
+        &visible,
+        screen_of(&visible).contains("SP\nLITNEEDLE"),
+        "precondition: the needle should be split across two rows",
+    );
+}
+
+#[test]
+fn wait_for_screen_only_new_waits_for_output_after_the_call() {
+    let env = TmuxTestEnv::new();
+    let id = env.create("sh");
+    let mark = "ONLYNEW_MARK";
+
+    let send = env.run(&[
+        "session",
+        "send-keys",
+        "--session-id",
+        &id,
+        "--text",
+        &format!("sleep 2; echo {mark}"),
+    ]);
+    assert_success(&send, "send-keys");
+
+    // Default: the echoed command line already matches.
+    let default = wait_contains(&env, &id, mark, "10000");
+    let screen = screen_of(&default);
+    assert_output(
+        &default,
+        screen.contains(&format!("echo {mark}")) && !has_line(&screen, mark),
+        "default --contains should return on the echoed command line",
+    );
+
+    let only_new = env.run(&[
+        "session",
+        "wait-for-screen",
+        "--session-id",
+        &id,
+        "--contains",
+        mark,
+        "--only-new",
+        "--timeout-ms",
+        "10000",
+    ]);
+    assert_output(
+        &only_new,
+        has_line(&screen_of(&only_new), mark),
+        "--only-new should return after the output line appears",
+    );
+
+    let unchanged = env.run(&[
+        "session",
+        "wait-for-screen",
+        "--session-id",
+        &id,
+        "--contains",
+        mark,
+        "--only-new",
+        "--timeout-ms",
+        "300",
+    ]);
+    assert_exit(&unchanged, 254, "--only-new with nothing new");
+}
+
+#[test]
+fn wait_for_screen_only_new_requires_contains() {
+    let env = TmuxTestEnv::new();
+    let id = env.create("sleep 30");
+    let output = env.run(&[
+        "session",
+        "wait-for-screen",
+        "--session-id",
+        &id,
+        "--idle-ms",
+        "10",
+        "--only-new",
+    ]);
+    assert_exit(&output, 252, "--only-new without --contains");
+}
+
+#[test]
+fn wait_for_screen_reports_a_session_that_ends() {
+    let env = TmuxTestEnv::new();
+    let id = env.create("sh -c 'echo LAST_WORDS; sleep 2'");
+
+    let start = Instant::now();
+    let output = wait_contains(&env, &id, "never-printed", "20000");
+    let elapsed = start.elapsed();
+    assert_exit(&output, 254, "wait on a session that ends");
+    let stderr = stderr_of(&output);
+    assert_output(
+        &output,
+        stderr.starts_with(&format!(
+            "wait-for-screen stopped because session {id} ended\n"
+        )) && stderr.contains("LAST_WORDS"),
+        "stderr should say the session ended and show the last screen",
+    );
+    assert_output(
+        &output,
+        elapsed < Duration::from_secs(15),
+        &format!("should stop when the session ends, took {elapsed:?}"),
+    );
+
+    let missing = wait_contains(&env, &id, "never-printed", "5000");
+    assert_exit(&missing, 254, "wait on a missing session");
+    assert_output(
+        &missing,
+        stderr_of(&missing).contains(&format!("session not found: {id}")),
+        "stderr should say the session was not found",
+    );
+}
+
+#[test]
 fn wait_for_screen_idle_ms_succeeds_on_static_prompt() {
     let env = TmuxTestEnv::new();
     let id = env.create("sh -c 'echo STATIC_PROMPT; sleep 30'");
@@ -510,6 +651,57 @@ fn wait_for_screen_idle_ms_succeeds_on_static_prompt() {
         "5000",
     ]);
     assert_success(&wait_idle_only, "wait --idle-ms");
+}
+
+const TICKER: &str =
+    r#"sh -c 'echo PRESENT_MARK; i=0; while :; do i=$((i+1)); echo "tick $i"; sleep 0.02; done'"#;
+
+#[test]
+fn wait_for_screen_idle_ms_times_out_on_a_changing_screen() {
+    let env = TmuxTestEnv::new();
+    let id = env.create(TICKER);
+    let output = env.run(&[
+        "session",
+        "wait-for-screen",
+        "--session-id",
+        &id,
+        "--idle-ms",
+        "200",
+        "--timeout-ms",
+        "800",
+    ]);
+    assert_exit(
+        &output,
+        254,
+        "--idle-ms on a screen that changes every 20 ms",
+    );
+}
+
+#[test]
+fn wait_for_screen_needs_both_contains_and_idle() {
+    let env = TmuxTestEnv::new();
+    let id = env.create(TICKER);
+    assert_success(
+        &wait_contains(&env, &id, "PRESENT_MARK", "5000"),
+        "wait PRESENT_MARK",
+    );
+    let output = env.run(&[
+        "session",
+        "wait-for-screen",
+        "--session-id",
+        &id,
+        "--contains",
+        "PRESENT_MARK",
+        "--idle-ms",
+        "200",
+        "--timeout-ms",
+        "800",
+    ]);
+    assert_exit(
+        &output,
+        254,
+        "--contains (present) --idle-ms on a changing screen",
+    );
 }
 
 #[test]

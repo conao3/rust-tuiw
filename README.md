@@ -136,7 +136,16 @@ tuiw session wait-for-screen --session-id 2a638ef5 --contains READY --timeout-ms
 tuiw session wait-for-screen --session-id 2a638ef5 --idle-ms 200
 ```
 
-`--contains` matches against scrollback plus the visible screen with ANSI colors stripped. `--idle-ms` watches the visible screen only; it is meant for static prompts, and a TUI that redraws continuously will never become idle. On success, `wait-for-screen` prints the same JSON as `get-screen` (`SessionId` and `Screen`). On timeout, it exits with code 254 and prints the last visible screen to stderr.
+`--contains` holds when the scrollback plus the visible screen contains the text, with ANSI colors stripped and wrapped lines joined (text that a soft wrap splits across two rows still matches). It holds at once when the text is already there: the echoed command line and earlier output count. To send a command and then wait for its output, add `--only-new` (paired with `--no-only-new`, default): the command counts the occurrences of the text when it starts and succeeds when a later capture holds more occurrences than the lowest count seen so far (the count can drop when the screen is cleared or the history is trimmed). `--only-new` needs `--contains`.
+
+```bash
+tuiw session send-keys --session-id 2a638ef5 --text "make test"
+tuiw session wait-for-screen --session-id 2a638ef5 --contains "tests passed" --only-new
+```
+
+`--idle-ms` watches the visible screen only; it is meant for static prompts, and a TUI that redraws continuously will never become idle. When both are given, both must hold.
+
+On success, `wait-for-screen` prints `SessionId` and `Screen`, like `get-screen`, but `Screen` has the colors stripped. `Screen` is the visible screen of the same capture that satisfied the conditions; when `--contains` matched only in the scrollback, `Screen` does not show the text. `Screen` keeps wrapped lines split, so text that a soft wrap splits shows with a line break in it. On timeout, it exits with code 254 and prints `wait-for-screen timed out after <ms> ms` and the last visible screen to stderr. When the session ends while waiting, it exits with code 254 and prints `wait-for-screen stopped because session <id> ended` and the last visible screen to stderr.
 
 #### 6. Close Session
 

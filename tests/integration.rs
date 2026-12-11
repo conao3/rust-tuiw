@@ -117,3 +117,29 @@ fn create_session_missing_cwd_exits_254() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn missing_tmux_in_path_exits_254_with_install_hint() {
+    let env = TmuxTestEnv::new();
+    let empty_dir = env.temp_dir().join("empty-path");
+    std::fs::create_dir_all(&empty_dir).expect("create empty PATH dir");
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_tuiw"))
+        .env("PATH", &empty_dir)
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .args(["session", "list-sessions"])
+        .output()
+        .expect("execute tuiw binary");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(254),
+        "expected exit 254, stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("tmux not found"),
+        "expected stderr to mention 'tmux not found', got: {stderr}"
+    );
+}

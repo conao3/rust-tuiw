@@ -1,16 +1,45 @@
 use anyhow::{Context, Result};
-use tokio::process::Command;
+use std::process::Command;
+
+pub const TMUX_NOT_FOUND_MESSAGE: &str = "tmux not found in PATH; install tmux (apt install tmux, brew install tmux, or nix profile install nixpkgs#tmux)";
+
+pub fn ensure_tmux_available() -> Result<()> {
+    let found = std::env::var_os("PATH").is_some_and(|path_var| {
+        std::env::split_paths(&path_var).any(|dir| {
+            let candidate = dir.join("tmux");
+            is_executable(&candidate)
+        })
+    });
+    if !found {
+        anyhow::bail!("{TMUX_NOT_FOUND_MESSAGE}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_executable(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &std::path::Path) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file())
+        .unwrap_or(false)
+}
 
 fn to_tmux_session_name(session_id: &str) -> String {
     format!("tuiw-{}", session_id)
 }
 
-pub async fn create_session(session_id: &str, command: &str, cwd: &str) -> Result<()> {
+pub fn create_session(session_id: &str, command: &str, cwd: &str) -> Result<()> {
     let name = to_tmux_session_name(session_id);
     let output = Command::new("tmux")
         .args(["new-session", "-d", "-s", &name, "-c", cwd, command])
         .output()
-        .await
         .context("failed to execute tmux new-session")?;
 
     if !output.status.success() {
@@ -21,15 +50,15 @@ pub async fn create_session(session_id: &str, command: &str, cwd: &str) -> Resul
     Ok(())
 }
 
-pub async fn send_keys(session_id: &str, keys: &str) -> Result<()> {
-    send_input(session_id, keys, false).await
+pub fn send_keys(session_id: &str, keys: &str) -> Result<()> {
+    send_input(session_id, keys, false)
 }
 
-pub async fn send_text(session_id: &str, text: &str) -> Result<()> {
-    send_input(session_id, text, true).await
+pub fn send_text(session_id: &str, text: &str) -> Result<()> {
+    send_input(session_id, text, true)
 }
 
-async fn send_input(session_id: &str, input: &str, literal: bool) -> Result<()> {
+fn send_input(session_id: &str, input: &str, literal: bool) -> Result<()> {
     let target = format!("={}:", to_tmux_session_name(session_id));
     let mut command = Command::new("tmux");
     command.args(["send-keys", "-t", &target]);
@@ -44,7 +73,6 @@ async fn send_input(session_id: &str, input: &str, literal: bool) -> Result<()> 
     let output = command
         .args(["--", input.as_ref()])
         .output()
-        .await
         .context("failed to execute tmux send-keys")?;
 
     if !output.status.success() {
@@ -55,7 +83,7 @@ async fn send_input(session_id: &str, input: &str, literal: bool) -> Result<()> 
     Ok(())
 }
 
-pub async fn capture_pane_with_color(session_id: &str, with_color: bool) -> Result<String> {
+pub fn capture_pane_with_color(session_id: &str, with_color: bool) -> Result<String> {
     let session = to_tmux_session_name(session_id);
     let mut args = vec!["capture-pane", "-t", &session, "-p"];
     if with_color {
@@ -65,7 +93,6 @@ pub async fn capture_pane_with_color(session_id: &str, with_color: bool) -> Resu
     let output = Command::new("tmux")
         .args(&args)
         .output()
-        .await
         .context("failed to execute tmux capture-pane")?;
 
     if !output.status.success() {
@@ -79,12 +106,11 @@ pub async fn capture_pane_with_color(session_id: &str, with_color: bool) -> Resu
     Ok(stdout)
 }
 
-pub async fn kill_session(session_id: &str) -> Result<()> {
+pub fn kill_session(session_id: &str) -> Result<()> {
     let session = to_tmux_session_name(session_id);
     let output = Command::new("tmux")
         .args(["kill-session", "-t", &session])
         .output()
-        .await
         .context("failed to execute tmux kill-session")?;
 
     if !output.status.success() {
@@ -95,22 +121,20 @@ pub async fn kill_session(session_id: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn session_exists(session_id: &str) -> Result<bool> {
+pub fn session_exists(session_id: &str) -> Result<bool> {
     let session = to_tmux_session_name(session_id);
     let output = Command::new("tmux")
         .args(["has-session", "-t", &session])
         .output()
-        .await
         .context("failed to execute tmux has-session")?;
 
     Ok(output.status.success())
 }
 
-pub async fn list_sessions() -> Result<Vec<String>> {
+pub fn list_sessions() -> Result<Vec<String>> {
     let output = Command::new("tmux")
         .args(["list-sessions", "-F", "#{session_name}"])
         .output()
-        .await
         .context("failed to execute tmux list-sessions")?;
 
     if !output.status.success() {

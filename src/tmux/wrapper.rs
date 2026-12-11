@@ -1,9 +1,15 @@
 use anyhow::{Context, Result};
+use std::borrow::Cow;
 use std::process::Command;
+use std::time::Duration;
 
 pub const TMUX_NOT_FOUND_MESSAGE: &str = "tmux not found in PATH; install tmux (apt install tmux, brew install tmux, or nix profile install nixpkgs#tmux)";
 pub const OPTION_COMMAND: &str = "@tuiw_command";
 pub const OPTION_CWD: &str = "@tuiw_cwd";
+/// Attempts of `tmux new-session` when tmux fails to fork the pane (provisional).
+pub const NEW_SESSION_ATTEMPTS: u32 = 3;
+/// Pause between two `tmux new-session` attempts (provisional).
+pub const NEW_SESSION_RETRY_PAUSE: Duration = Duration::from_millis(100);
 
 pub fn ensure_tmux_available() -> Result<()> {
     let found = std::env::var_os("PATH").is_some_and(|path_var| {
@@ -45,19 +51,49 @@ fn to_exact_pane_target(session_id: &str) -> String {
     format!("={}:", to_tmux_session_name(session_id))
 }
 
+/// tmux treats a final unescaped semicolon of an argument as a command separator.
+fn escape_trailing_semicolon(value: &str) -> Cow<'_, str> {
+    match value.strip_suffix(';') {
+        Some(prefix) => Cow::Owned(format!("{prefix}\\;")),
+        None => Cow::Borrowed(value),
+    }
+}
+
+/// tmux could not start the pane process; seen on macOS under parallel creation
+/// (`create window failed: fork failed: Device not configured`).
+fn is_transient_new_session_stderr(stderr: &str) -> bool {
+    stderr.contains("fork failed")
+}
+
 pub fn create_session(session_id: &str, command: &str, cwd: &str) -> Result<()> {
     let name = to_tmux_session_name(session_id);
-    let output = Command::new("tmux")
-        .args(["new-session", "-d", "-s", &name, "-c", cwd, command])
-        .output()
-        .context("failed to execute tmux new-session")?;
+    let cwd = escape_trailing_semicolon(cwd);
+    let command = escape_trailing_semicolon(command);
+    let mut attempt = 1;
+    loop {
+        let output = Command::new("tmux")
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                &name,
+                "-c",
+                cwd.as_ref(),
+                command.as_ref(),
+            ])
+            .output()
+            .context("failed to execute tmux new-session")?;
 
-    if !output.status.success() {
+        if output.status.success() {
+            return Ok(());
+        }
         let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("tmux new-session failed: {}", stderr);
+        if attempt >= NEW_SESSION_ATTEMPTS || !is_transient_new_session_stderr(&stderr) {
+            anyhow::bail!("tmux new-session failed: {}", stderr);
+        }
+        attempt += 1;
+        std::thread::sleep(NEW_SESSION_RETRY_PAUSE);
     }
-
-    Ok(())
 }
 
 /// tmux could not resolve the target because the session, or its last pane, is gone.
@@ -74,8 +110,9 @@ fn is_missing_session_stderr(stderr: &str) -> bool {
 
 pub fn set_session_option(session_id: &str, name: &str, value: &str) -> Result<bool> {
     let target = to_exact_pane_target(session_id);
+    let value = escape_trailing_semicolon(value);
     let output = Command::new("tmux")
-        .args(["set-option", "-t", &target, "--", name, value])
+        .args(["set-option", "-t", &target, "--", name, value.as_ref()])
         .output()
         .context("failed to execute tmux set-option")?;
 
@@ -133,11 +170,7 @@ fn send_input(session_id: &str, input: &str, literal: bool) -> Result<()> {
     if literal {
         command.arg("-l");
     }
-    // tmux treats a final unescaped semicolon as a command separator.
-    let input = match input.strip_suffix(';') {
-        Some(prefix) => std::borrow::Cow::Owned(format!("{prefix}\\;")),
-        None => std::borrow::Cow::Borrowed(input),
-    };
+    let input = escape_trailing_semicolon(input);
     let output = command
         .args(["--", input.as_ref()])
         .output()
@@ -305,6 +338,24 @@ pub fn list_sessions() -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escapes_only_a_trailing_semicolon() {
+        assert_eq!(escape_trailing_semicolon("a;b"), "a;b");
+        assert_eq!(escape_trailing_semicolon("a;"), "a\\;");
+        assert_eq!(escape_trailing_semicolon("a\\;"), "a\\\\;");
+        assert_eq!(escape_trailing_semicolon(""), "");
+    }
+
+    #[test]
+    fn retries_only_fork_failures() {
+        assert!(is_transient_new_session_stderr(
+            "create window failed: fork failed: Device not configured\n"
+        ));
+        assert!(!is_transient_new_session_stderr(
+            "duplicate session: tuiw-0\n"
+        ));
+    }
 
     #[test]
     fn splits_wait_capture_at_separator_line() {

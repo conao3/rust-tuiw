@@ -239,6 +239,37 @@ fn list_sessions_round_trips_command_with_tab_and_newline() {
 }
 
 #[test]
+fn list_sessions_round_trips_trailing_semicolons() {
+    let env = TmuxTestEnv::new();
+    let cwd = env.temp_dir().join("cwd;");
+    std::fs::create_dir_all(&cwd).expect("create cwd ending in ;");
+    let cwd = cwd.canonicalize().expect("canonicalize cwd");
+    let cwd_str = cwd.to_string_lossy().into_owned();
+
+    let mut expected = Vec::new();
+    for cmd in ["sleep 30 # ;", r"sleep 30 # \;"] {
+        let create = env.run(&[
+            "session",
+            "create-session",
+            "--command",
+            cmd,
+            "--cwd",
+            &cwd_str,
+        ]);
+        expected.push((session_id_of(&create), cmd));
+    }
+
+    let listing = list(&env);
+    for (id, cmd) in expected {
+        let entry = listing.entry(&id);
+        listing.check(
+            entry["Command"] == cmd && entry["Cwd"] == cwd_str.as_str(),
+            &format!("{id} should have Command {cmd:?} and Cwd {cwd_str:?}"),
+        );
+    }
+}
+
+#[test]
 fn home_config_tuiw_dir_is_never_created() {
     let env = TmuxTestEnv::new();
     let id = env.create("sleep 30");
@@ -320,6 +351,103 @@ fn create_session_empty_or_whitespace_command_exits_252() {
         listing.sessions.is_empty(),
         "no session should have been created",
     );
+}
+
+const FORK_FAILED: &str = "create window failed: fork failed: Device not configured";
+
+#[test]
+fn create_session_retries_fork_failures() {
+    let env = TmuxTestEnv::new();
+    let output = env.run_failing(
+        &["session", "create-session", "--command", "sleep 30"],
+        "new-session",
+        FORK_FAILED,
+        Some(2),
+    );
+    let id = session_id_of(&output);
+    assert_output(
+        &output,
+        env.failing_calls("new-session") == 3,
+        "expected three new-session attempts",
+    );
+    let listing = list(&env);
+    listing.check(
+        listing.ids() == BTreeSet::from([id]),
+        "the session should be listed",
+    );
+}
+
+#[test]
+fn create_session_gives_up_after_three_fork_failures() {
+    let env = TmuxTestEnv::new();
+    let start = Instant::now();
+    let output = env.run_failing(
+        &["session", "create-session", "--command", "sleep 30"],
+        "new-session",
+        FORK_FAILED,
+        None,
+    );
+    let elapsed = start.elapsed();
+    assert_exit(&output, 254, "create-session when every fork fails");
+    assert_output(
+        &output,
+        stderr_of(&output).contains("fork failed"),
+        "stderr should carry the tmux error",
+    );
+    assert_output(
+        &output,
+        env.failing_calls("new-session") == 3,
+        "expected exactly three new-session attempts",
+    );
+    assert_output(
+        &output,
+        elapsed >= Duration::from_millis(200),
+        &format!("two pauses of 100 ms expected, took {elapsed:?}"),
+    );
+}
+
+#[test]
+fn create_session_does_not_retry_other_errors() {
+    let env = TmuxTestEnv::new();
+    let output = env.run_failing(
+        &["session", "create-session", "--command", "sleep 30"],
+        "new-session",
+        "some other failure",
+        None,
+    );
+    assert_exit(&output, 254, "create-session with a non-transient error");
+    assert_output(
+        &output,
+        env.failing_calls("new-session") == 1,
+        "a non-transient error should not be retried",
+    );
+}
+
+#[test]
+fn create_session_kills_its_session_when_an_option_write_fails() {
+    let env = TmuxTestEnv::new();
+    let output = env.run_failing(
+        &["session", "create-session", "--command", "sleep 30"],
+        "set-option",
+        "set-option exploded",
+        None,
+    );
+    assert_exit(&output, 254, "create-session with a failing set-option");
+    assert_output(&output, output.stdout.is_empty(), "stdout should be empty");
+    assert_output(
+        &output,
+        env.failing_calls("set-option") == 1,
+        "expected one set-option call",
+    );
+
+    let raw = env.tmux(&["list-sessions", "-F", "#{session_name}"]);
+    assert_output(
+        &raw,
+        !String::from_utf8_lossy(&raw.stdout).contains("tuiw-"),
+        "the created session should have been killed",
+    );
+    let listing = list(&env);
+    listing.check(listing.sessions.is_empty(), "no session should be listed");
 }
 
 #[test]

@@ -196,6 +196,33 @@ fn immediate_exit_error(command: &str) -> CliError {
     CliError::Target(format!("command exited immediately: {command}"))
 }
 
+/// Everything `create-session` does after `new-session` succeeded.
+fn finish_create_session(
+    global: &GlobalArgs,
+    session_id: &str,
+    command: &str,
+    cwd: &str,
+) -> Result<(), CliError> {
+    for (name, value) in [
+        (wrapper::OPTION_COMMAND, command),
+        (wrapper::OPTION_CWD, cwd),
+    ] {
+        if !wrapper::set_session_option(session_id, name, value).map_err(target)? {
+            return Err(immediate_exit_error(command));
+        }
+    }
+    std::thread::sleep(IMMEDIATE_EXIT_CHECK_DELAY);
+    if !wrapper::session_exists(session_id).map_err(target)? {
+        return Err(immediate_exit_error(command));
+    }
+    print_output(
+        global,
+        &CreateSessionOutput {
+            session_id: session_id.to_string(),
+        },
+    )
+}
+
 /// Tracks `--contains` with `--only-new`: the lowest occurrence count seen so far.
 #[derive(Debug, Default)]
 struct NewTextTracker {
@@ -314,26 +341,12 @@ pub fn run_client(cli: Cli) -> Result<(), CliError> {
             let session_id = SessionId::new();
 
             wrapper::create_session(&session_id.0, &command, &cwd_str).map_err(target)?;
-            if !wrapper::set_session_option(&session_id.0, wrapper::OPTION_COMMAND, &command)
-                .map_err(target)?
-            {
-                return Err(immediate_exit_error(&command));
+            let result = finish_create_session(&global, &session_id.0, &command, &cwd_str);
+            if result.is_err() {
+                // The ID was never printed, so nobody else can reach this session.
+                let _ = wrapper::kill_session(&session_id.0);
             }
-            if !wrapper::set_session_option(&session_id.0, wrapper::OPTION_CWD, &cwd_str)
-                .map_err(target)?
-            {
-                return Err(immediate_exit_error(&command));
-            }
-            std::thread::sleep(IMMEDIATE_EXIT_CHECK_DELAY);
-            if !wrapper::session_exists(&session_id.0).map_err(target)? {
-                return Err(immediate_exit_error(&command));
-            }
-            print_output(
-                &global,
-                &CreateSessionOutput {
-                    session_id: session_id.0,
-                },
-            )
+            result
         }
         SessionCommand::SendKeys(args) => {
             let session_id = validated_session_id(args.session_id)?;

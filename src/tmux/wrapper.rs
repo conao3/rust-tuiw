@@ -3,6 +3,8 @@ use std::borrow::Cow;
 use std::process::Command;
 use std::time::Duration;
 
+use crate::types::is_valid_session_id;
+
 pub const TMUX_NOT_FOUND_MESSAGE: &str = "tmux not found in PATH; install tmux (apt install tmux, brew install tmux, or nix profile install nixpkgs#tmux)";
 pub const OPTION_COMMAND: &str = "@tuiw_command";
 pub const OPTION_CWD: &str = "@tuiw_cwd";
@@ -104,8 +106,15 @@ fn is_missing_session_stderr(stderr: &str) -> bool {
         || stderr.contains("can't find pane")
         || stderr.contains("no current target")
         || stderr.contains("no such session")
-        || stderr.contains("no server running")
+        || is_no_server_stderr(stderr)
         || stderr.contains("server exited unexpectedly")
+}
+
+/// The two messages tmux prints when no server listens on the socket.
+fn is_no_server_stderr(stderr: &str) -> bool {
+    stderr.contains("no server running")
+        || (stderr.contains("error connecting to")
+            && stderr.contains("(No such file or directory)"))
 }
 
 pub fn set_session_option(session_id: &str, name: &str, value: &str) -> Result<bool> {
@@ -317,7 +326,7 @@ pub fn list_sessions() -> Result<Vec<String>> {
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.contains("no server running") || stderr.contains("No such file or directory") {
+        if is_no_server_stderr(&stderr) {
             return Ok(Vec::new());
         }
         anyhow::bail!("tmux list-sessions failed: {}", stderr);
@@ -329,6 +338,7 @@ pub fn list_sessions() -> Result<Vec<String>> {
     let session_ids: Vec<String> = stdout
         .lines()
         .filter_map(|line| line.strip_prefix("tuiw-"))
+        .filter(|id| is_valid_session_id(id))
         .map(|s| s.to_string())
         .collect();
 
@@ -345,6 +355,22 @@ mod tests {
         assert_eq!(escape_trailing_semicolon("a;"), "a\\;");
         assert_eq!(escape_trailing_semicolon("a\\;"), "a\\\\;");
         assert_eq!(escape_trailing_semicolon(""), "");
+    }
+
+    #[test]
+    fn recognizes_no_server_messages_only() {
+        assert!(is_no_server_stderr(
+            "no server running on /tmp/tmux-1000/default\n"
+        ));
+        assert!(is_no_server_stderr(
+            "error connecting to /tmp/tmux-1000/x (No such file or directory)\n"
+        ));
+        assert!(!is_no_server_stderr(
+            "open /tmp/x failed (No such file or directory)\n"
+        ));
+        assert!(!is_no_server_stderr(
+            "error connecting to /tmp/tmux-1000/x (Permission denied)\n"
+        ));
     }
 
     #[test]

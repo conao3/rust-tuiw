@@ -270,6 +270,96 @@ fn list_sessions_round_trips_trailing_semicolons() {
 }
 
 #[test]
+fn list_sessions_lists_only_valid_session_ids() {
+    let env = TmuxTestEnv::new();
+    let created = env.create("sleep 30");
+    for name in ["tuiw-0000bbbb", "tuiw-notours", "tuiw-0000aaaa9"] {
+        assert_success(
+            &env.tmux(&["new-session", "-d", "-s", name, "sleep 30"]),
+            &format!("tmux new-session -s {name}"),
+        );
+    }
+
+    let listing = list(&env);
+    listing.check(
+        listing.ids() == BTreeSet::from([created, "0000bbbb".to_string()]),
+        "only valid session ids should be listed",
+    );
+    let bare = listing.entry("0000bbbb");
+    listing.check(
+        bare["Command"] == "" && bare["Cwd"] == "",
+        "a session without options should have empty Command and Cwd",
+    );
+}
+
+#[test]
+fn list_sessions_without_server_is_empty() {
+    let env = TmuxTestEnv::new();
+
+    let never_started = env.tmux(&["list-sessions"]);
+    assert_output(
+        &never_started,
+        stderr_of(&never_started).contains("error connecting to"),
+        "precondition: no socket file yet",
+    );
+    let listing = list(&env);
+    listing.check(listing.sessions.is_empty(), "no server: empty list");
+
+    env.create("sleep 30");
+    assert_success(&env.tmux(&["kill-server"]), "tmux kill-server");
+    let stopped = env.tmux(&["list-sessions"]);
+    assert_output(
+        &stopped,
+        stderr_of(&stopped).contains("no server running"),
+        "precondition: socket file left by the stopped server",
+    );
+    let listing = list(&env);
+    listing.check(listing.sessions.is_empty(), "stopped server: empty list");
+
+    for message in [
+        "no server running on /nonexistent/socket",
+        "error connecting to /nonexistent/socket (No such file or directory)",
+    ] {
+        let output = env.run_failing(
+            &["session", "list-sessions"],
+            "list-sessions",
+            message,
+            None,
+        );
+        assert_success(
+            &output,
+            &format!("list-sessions with tmux error {message:?}"),
+        );
+        assert_output(
+            &output,
+            json_of(&output)["Sessions"] == serde_json::json!([]),
+            "expected an empty list",
+        );
+    }
+}
+
+#[test]
+fn list_sessions_reports_other_tmux_errors() {
+    let env = TmuxTestEnv::new();
+    for message in [
+        "open /nonexistent failed (No such file or directory)",
+        "error connecting to /nonexistent (Permission denied)",
+    ] {
+        let output = env.run_failing(
+            &["session", "list-sessions"],
+            "list-sessions",
+            message,
+            None,
+        );
+        assert_exit(
+            &output,
+            254,
+            &format!("list-sessions with tmux error {message:?}"),
+        );
+    }
+}
+
+#[test]
 fn home_config_tuiw_dir_is_never_created() {
     let env = TmuxTestEnv::new();
     let id = env.create("sleep 30");

@@ -353,12 +353,21 @@ fn list_sessions_without_server_is_empty() {
 
     env.create("sleep 30");
     assert_success(&env.tmux(&["kill-server"]), "tmux kill-server");
-    let stopped = env.tmux(&["list-sessions"]);
-    assert_output(
-        &stopped,
-        stderr_of(&stopped).contains("no server running"),
-        "precondition: socket file left by the stopped server",
-    );
+    // kill-server returns before the server has exited; until then tmux may
+    // answer "server exited unexpectedly". Wait for the stopped state.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let stopped = env.tmux(&["list-sessions"]);
+        if stderr_of(&stopped).contains("no server running") {
+            break;
+        }
+        assert_output(
+            &stopped,
+            Instant::now() < deadline,
+            "precondition: socket file left by the stopped server",
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let listing = list(&env);
     listing.check(listing.sessions.is_empty(), "stopped server: empty list");
 

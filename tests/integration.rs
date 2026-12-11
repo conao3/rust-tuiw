@@ -470,9 +470,8 @@ fn create_session_true_command_exits_254() {
 #[test]
 fn create_session_bash_succeeds_five_times() {
     let env = TmuxTestEnv::new();
-    // Keep the server up: deleting its last session makes it exit, and a
-    // create-session during that shutdown gets "server exited unexpectedly".
-    env.create("sleep 30");
+    // Each delete closes the server's last session, so each create meets a
+    // server that is exiting or gone.
     for i in 0..5 {
         let id = env.create("bash");
         let screen = env.run(&["session", "get-screen", "--session-id", &id]);
@@ -517,6 +516,28 @@ fn create_session_retries_fork_failures() {
         &output,
         env.failing_calls("new-session") == 3,
         "expected three new-session attempts",
+    );
+    let listing = list(&env);
+    listing.check(
+        listing.ids() == BTreeSet::from([id]),
+        "the session should be listed",
+    );
+}
+
+#[test]
+fn create_session_retries_when_the_server_was_exiting() {
+    let env = TmuxTestEnv::new();
+    let output = env.run_failing(
+        &["session", "create-session", "--command", "sleep 30"],
+        "new-session",
+        "server exited unexpectedly",
+        Some(1),
+    );
+    let id = session_id_of(&output);
+    assert_output(
+        &output,
+        env.failing_calls("new-session") == 2,
+        "expected two new-session attempts",
     );
     let listing = list(&env);
     listing.check(

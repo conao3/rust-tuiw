@@ -8,7 +8,7 @@ use crate::types::is_valid_session_id;
 pub const TMUX_NOT_FOUND_MESSAGE: &str = "tmux not found in PATH; install tmux (apt install tmux, brew install tmux, or nix profile install nixpkgs#tmux)";
 pub const OPTION_COMMAND: &str = "@tuiw_command";
 pub const OPTION_CWD: &str = "@tuiw_cwd";
-/// Attempts of `tmux new-session` when tmux fails to fork the pane (provisional).
+/// Attempts of `tmux new-session` when it fails in a way that can pass on a rerun (provisional).
 pub const NEW_SESSION_ATTEMPTS: u32 = 3;
 /// Pause between two `tmux new-session` attempts (provisional).
 pub const NEW_SESSION_RETRY_PAUSE: Duration = Duration::from_millis(100);
@@ -61,10 +61,12 @@ fn escape_trailing_semicolon(value: &str) -> Cow<'_, str> {
     }
 }
 
-/// tmux could not start the pane process; seen on macOS under parallel creation
-/// (`create window failed: fork failed: Device not configured`).
+/// `new-session` failed without creating a session and can succeed when run again:
+/// tmux could not start the pane process (macOS under parallel creation,
+/// `create window failed: fork failed: Device not configured`), or the server was
+/// exiting after its last session closed (`server exited unexpectedly`).
 fn is_transient_new_session_stderr(stderr: &str) -> bool {
-    stderr.contains("fork failed")
+    stderr.contains("fork failed") || stderr.contains("server exited unexpectedly")
 }
 
 pub fn create_session(session_id: &str, command: &str, cwd: &str) -> Result<()> {
@@ -374,9 +376,12 @@ mod tests {
     }
 
     #[test]
-    fn retries_only_fork_failures() {
+    fn retries_only_failures_that_can_pass_on_a_rerun() {
         assert!(is_transient_new_session_stderr(
             "create window failed: fork failed: Device not configured\n"
+        ));
+        assert!(is_transient_new_session_stderr(
+            "server exited unexpectedly\n"
         ));
         assert!(!is_transient_new_session_stderr(
             "duplicate session: tuiw-0\n"

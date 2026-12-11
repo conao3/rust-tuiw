@@ -317,3 +317,121 @@ fn home_config_tuiw_dir_is_never_created() {
         "$HOME/.config/tuiw should never be created"
     );
 }
+
+#[test]
+fn create_session_nonexistent_command_exits_254() {
+    let env = TmuxTestEnv::new();
+    let output = env.run(&[
+        "session",
+        "create-session",
+        "--command",
+        "nonexistent-command-xyz",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(254),
+        "expected exit 254, got {:?}, stdout: {}, stderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "stdout should be empty on immediate exit, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("exited immediately") && stderr.contains("nonexistent-command-xyz"),
+        "stderr should report immediate exit and command name, got: {stderr}"
+    );
+
+    let list = env.run(&["session", "list-sessions"]);
+    assert!(list.status.success());
+    let sessions = parse_json(&list.stdout)["Sessions"]
+        .as_array()
+        .expect("Sessions array")
+        .clone();
+    assert!(
+        sessions.is_empty(),
+        "no tuiw-* session should remain, got: {sessions:?}"
+    );
+}
+
+#[test]
+fn create_session_true_command_exits_254() {
+    let env = TmuxTestEnv::new();
+    let output = env.run(&["session", "create-session", "--command", "true"]);
+    assert_eq!(
+        output.status.code(),
+        Some(254),
+        "expected exit 254 for `true`, got {:?}, stdout: {}, stderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "stdout should be empty, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("exited immediately") && stderr.contains("true"),
+        "stderr should report immediate exit and command name, got: {stderr}"
+    );
+}
+
+#[test]
+fn create_session_bash_succeeds_five_times() {
+    let env = TmuxTestEnv::new();
+    for i in 0..5 {
+        let create = env.run(&["session", "create-session", "--command", "bash"]);
+        assert!(
+            create.status.success(),
+            "iteration {i}: create-session --command bash failed: {}",
+            String::from_utf8_lossy(&create.stderr)
+        );
+        let id = parse_json(&create.stdout)["SessionId"]
+            .as_str()
+            .expect("SessionId")
+            .to_string();
+
+        let screen = env.run(&["session", "get-screen", "--session-id", &id]);
+        assert!(
+            screen.status.success(),
+            "iteration {i}: bash session {id} should exist: {}",
+            String::from_utf8_lossy(&screen.stderr)
+        );
+
+        let delete = env.run(&["session", "delete-session", "--session-id", &id]);
+        assert!(delete.status.success());
+    }
+}
+
+#[test]
+fn create_session_empty_or_whitespace_command_exits_252() {
+    let env = TmuxTestEnv::new();
+    for bad_cmd in ["", "   "] {
+        let output = env.run(&["session", "create-session", "--command", bad_cmd]);
+        assert_eq!(
+            output.status.code(),
+            Some(252),
+            "expected exit 252 for --command {bad_cmd:?}, got {:?}, stdout: {}, stderr: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let list = env.run(&["session", "list-sessions"]);
+    assert!(list.status.success());
+    let sessions = parse_json(&list.stdout)["Sessions"]
+        .as_array()
+        .expect("Sessions array")
+        .clone();
+    assert!(
+        sessions.is_empty(),
+        "no session should have been created, got: {sessions:?}"
+    );
+}

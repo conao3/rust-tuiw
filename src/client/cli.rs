@@ -168,14 +168,26 @@ fn required<T>(value: Option<T>, name: &str) -> Result<T, CliError> {
     value.ok_or_else(|| CliError::Param(format!("--{name} is required")))
 }
 
+const ECHOED_VALUE_MAX_CHARS: usize = 64;
+
 fn validated_session_id(value: Option<String>) -> Result<String, CliError> {
     let session_id = required(value, "session-id")?;
     if !is_valid_session_id(&session_id) {
-        return Err(CliError::Param(format!(
-            "--session-id must be 8 lowercase hex characters (0-9, a-f), got: {session_id:?}"
-        )));
+        return Err(invalid_session_id_error(&session_id));
     }
     Ok(session_id)
+}
+
+fn invalid_session_id_error(session_id: &str) -> CliError {
+    let shown: String = session_id.chars().take(ECHOED_VALUE_MAX_CHARS).collect();
+    let note = if shown.len() < session_id.len() {
+        format!(" (first {ECHOED_VALUE_MAX_CHARS} characters)")
+    } else {
+        String::new()
+    };
+    CliError::Param(format!(
+        "--session-id must be 8 lowercase hex characters (0-9, a-f), got: {shown:?}{note}"
+    ))
 }
 
 fn target(err: anyhow::Error) -> CliError {
@@ -668,5 +680,21 @@ mod tests {
         let mut tracker = NewTextTracker::default();
         assert!(!tracker.observe(1));
         assert!(tracker.observe(2));
+    }
+
+    #[test]
+    fn invalid_session_id_is_echoed_with_at_most_64_characters() {
+        let long = "a".repeat(5000);
+        let CliError::Param(message) = invalid_session_id_error(&long) else {
+            panic!("expected a parameter error");
+        };
+        assert!(message.contains(&"a".repeat(64)));
+        assert!(!message.contains(&"a".repeat(65)));
+
+        let CliError::Param(message) = invalid_session_id_error("日本語ab") else {
+            panic!("expected a parameter error");
+        };
+        assert!(message.contains("\"日本語ab\""));
+        assert!(!message.contains("first 64"));
     }
 }

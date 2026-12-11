@@ -190,6 +190,20 @@ fn invalid_session_ids_exit_252_without_affecting_live_session() {
 }
 
 #[test]
+fn long_invalid_session_id_is_echoed_truncated() {
+    let env = TmuxTestEnv::new();
+    let long_id = "a".repeat(5000);
+    let output = env.run(&["session", "get-screen", "--session-id", &long_id]);
+    assert_exit(&output, 252, "get-screen with a 5000-character id");
+    let stderr = stderr_of(&output);
+    assert_output(
+        &output,
+        stderr.contains(&"a".repeat(64)) && !stderr.contains(&"a".repeat(65)),
+        "stderr should echo exactly the first 64 characters of the id",
+    );
+}
+
+#[test]
 fn delete_nonexistent_valid_session_id_exits_254() {
     let env = TmuxTestEnv::new();
     let live_id = env.create("sleep 30");
@@ -201,6 +215,38 @@ fn delete_nonexistent_valid_session_id_exits_254() {
     };
     let output = env.run(&["session", "delete-session", "--session-id", missing_id]);
     assert_exit(&output, 254, "delete-session of a missing id");
+}
+
+#[test]
+fn session_ids_target_exact_session_names() {
+    let env = TmuxTestEnv::new();
+    let other = "tuiw-0000aaaax";
+    assert_success(
+        &env.tmux(&["new-session", "-d", "-s", other, "sleep 30"]),
+        "tmux new-session (not created by tuiw)",
+    );
+
+    let id = "0000aaaa";
+    for args in [
+        vec!["session", "delete-session", "--session-id", id],
+        vec!["session", "get-screen", "--session-id", id],
+        vec!["session", "send-keys", "--session-id", id, "--keys", "x"],
+        vec![
+            "session",
+            "wait-for-screen",
+            "--session-id",
+            id,
+            "--idle-ms",
+            "1",
+            "--timeout-ms",
+            "300",
+        ],
+    ] {
+        let output = env.run(&args);
+        assert_exit(&output, 254, &format!("{args:?} next to {other}"));
+        let alive = env.tmux(&["has-session", "-t", &format!("={other}")]);
+        assert_success(&alive, &format!("{other} should survive {args:?}"));
+    }
 }
 
 #[test]

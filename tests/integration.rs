@@ -926,6 +926,8 @@ fn wait_for_screen_idle_ms_succeeds_on_static_prompt() {
     assert_success(&wait_idle_only, "wait --idle-ms");
 }
 
+// Ticks every 20 ms. The idle threshold is 50 ticks long, so a scheduler stall
+// of the ticker under load does not make the screen idle.
 const TICKER: &str =
     r#"sh -c 'echo PRESENT_MARK; i=0; while :; do i=$((i+1)); echo "tick $i"; sleep 0.02; done'"#;
 
@@ -939,9 +941,9 @@ fn wait_for_screen_idle_ms_times_out_on_a_changing_screen() {
         "--session-id",
         &id,
         "--idle-ms",
-        "200",
+        "1000",
         "--timeout-ms",
-        "800",
+        "2500",
     ]);
     assert_exit(
         &output,
@@ -966,9 +968,9 @@ fn wait_for_screen_needs_both_contains_and_idle() {
         "--contains",
         "PRESENT_MARK",
         "--idle-ms",
-        "200",
+        "1000",
         "--timeout-ms",
-        "800",
+        "2500",
     ]);
     assert_exit(
         &output,

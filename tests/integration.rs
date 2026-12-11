@@ -793,16 +793,26 @@ fn wait_for_screen_contains_finds_text_split_by_a_soft_wrap() {
 #[test]
 fn wait_for_screen_only_new_waits_for_output_after_the_call() {
     let env = TmuxTestEnv::new();
-    let id = env.create("sh");
+    let create = env.run(&[
+        "session",
+        "create-session",
+        "--command",
+        "sh",
+        "--cwd",
+        &env.temp_dir().to_string_lossy(),
+    ]);
+    let id = session_id_of(&create);
     let mark = "ONLYNEW_MARK";
 
+    // The command prints its output only once the test creates `stop`, so the
+    // test controls when the output line appears.
     let send = env.run(&[
         "session",
         "send-keys",
         "--session-id",
         &id,
         "--text",
-        &format!("sleep 2; echo {mark}"),
+        &format!("until [ -e stop ]; do sleep 0.05; done; echo {mark}"),
     ]);
     assert_success(&send, "send-keys");
 
@@ -815,17 +825,34 @@ fn wait_for_screen_only_new_waits_for_output_after_the_call() {
         "default --contains should return on the echoed command line",
     );
 
-    let only_new = env.run(&[
-        "session",
-        "wait-for-screen",
-        "--session-id",
-        &id,
-        "--contains",
-        mark,
-        "--only-new",
-        "--timeout-ms",
-        "10000",
-    ]);
+    // --only-new must keep waiting while only the echoed line is there. The
+    // wrapper counts its capture-pane calls; after two polls the output is let out.
+    let only_new = std::thread::scope(|s| {
+        let wait = s.spawn(|| {
+            env.run_failing(
+                &[
+                    "session",
+                    "wait-for-screen",
+                    "--session-id",
+                    &id,
+                    "--contains",
+                    mark,
+                    "--only-new",
+                    "--timeout-ms",
+                    "20000",
+                ],
+                "capture-pane",
+                "unused",
+                Some(0),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while env.failing_calls("capture-pane") < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::fs::write(env.temp_dir().join("stop"), "").expect("create stop file");
+        wait.join().expect("wait thread")
+    });
     assert_output(
         &only_new,
         has_line(&screen_of(&only_new), mark),
@@ -865,10 +892,41 @@ fn wait_for_screen_only_new_requires_contains() {
 #[test]
 fn wait_for_screen_reports_a_session_that_ends() {
     let env = TmuxTestEnv::new();
-    let id = env.create("sh -c 'echo LAST_WORDS; sleep 2'");
+    let stop_file = env.temp_dir().join("stop-session");
+    let id = env.create(&format!(
+        "sh -c 'echo LAST_WORDS; while [ ! -e {} ]; do sleep 0.05; done'",
+        stop_file.display()
+    ));
 
+    // The wrapper counts the capture-pane calls of the wait without failing
+    // them. Polls run one after another, so a second call means the first
+    // capture has finished; only then is the session ended.
     let start = Instant::now();
-    let output = wait_contains(&env, &id, "never-printed", "20000");
+    let output = std::thread::scope(|s| {
+        let wait = s.spawn(|| {
+            env.run_failing(
+                &[
+                    "session",
+                    "wait-for-screen",
+                    "--session-id",
+                    &id,
+                    "--contains",
+                    "never-printed",
+                    "--timeout-ms",
+                    "20000",
+                ],
+                "capture-pane",
+                "unused",
+                Some(0),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while env.failing_calls("capture-pane") < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::fs::write(&stop_file, "").expect("create stop file");
+        wait.join().expect("wait thread")
+    });
     let elapsed = start.elapsed();
     assert_exit(&output, 254, "wait on a session that ends");
     let stderr = stderr_of(&output);

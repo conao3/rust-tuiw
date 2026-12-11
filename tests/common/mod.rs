@@ -300,12 +300,13 @@ impl TmuxTestEnv {
         output_with_deadline(cmd, &format!("tuiw {args:?} (failing {tmux_command})"))
     }
 
-    /// How many times the wrapper saw `tmux_command` while it was set to fail it.
+    /// How many times the wrapper saw `tmux_command` while it was set to fail it
+    /// (0 while the counter file is missing or being rewritten).
     pub fn failing_calls(&self, tmux_command: &str) -> u32 {
-        match fs::read_to_string(self.state_dir.join(format!("calls-{tmux_command}"))) {
-            Ok(text) => text.trim().parse().expect("call count"),
-            Err(_) => 0,
-        }
+        fs::read_to_string(self.state_dir.join(format!("calls-{tmux_command}")))
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .unwrap_or(0)
     }
 
     /// Runs the real tmux against this test's server.

@@ -60,7 +60,14 @@ pub fn create_session(session_id: &str, command: &str, cwd: &str) -> Result<()> 
     Ok(())
 }
 
-pub fn set_session_option(session_id: &str, name: &str, value: &str) -> Result<()> {
+fn is_missing_session_stderr(stderr: &str) -> bool {
+    stderr.contains("can't find session")
+        || stderr.contains("no such session")
+        || stderr.contains("no server running")
+        || stderr.contains("server exited unexpectedly")
+}
+
+pub fn set_session_option(session_id: &str, name: &str, value: &str) -> Result<bool> {
     let target = to_exact_pane_target(session_id);
     let output = Command::new("tmux")
         .args(["set-option", "-t", &target, "--", name, value])
@@ -69,10 +76,13 @@ pub fn set_session_option(session_id: &str, name: &str, value: &str) -> Result<(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if is_missing_session_stderr(&stderr) {
+            return Ok(false);
+        }
         anyhow::bail!("tmux set-option failed: {}", stderr);
     }
 
-    Ok(())
+    Ok(true)
 }
 
 pub fn get_session_option(session_id: &str, name: &str) -> Result<Option<String>> {
@@ -84,10 +94,7 @@ pub fn get_session_option(session_id: &str, name: &str) -> Result<Option<String>
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.contains("can't find session")
-            || stderr.contains("no such session")
-            || stderr.contains("no server running")
-        {
+        if is_missing_session_stderr(&stderr) {
             return Ok(None);
         }
         if stderr.contains("invalid option") || stderr.contains("unknown option") {
@@ -195,7 +202,7 @@ pub fn list_sessions() -> Result<Vec<String>> {
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.contains("no server running") {
+        if stderr.contains("no server running") || stderr.contains("No such file or directory") {
             return Ok(Vec::new());
         }
         anyhow::bail!("tmux list-sessions failed: {}", stderr);

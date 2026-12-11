@@ -143,6 +143,12 @@ fn print_output<T: Serialize>(global: &GlobalArgs, output: &T) -> Result<(), Cli
     Ok(())
 }
 
+const IMMEDIATE_EXIT_CHECK_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+
+fn immediate_exit_error(command: &str) -> CliError {
+    CliError::Target(format!("command exited immediately: {command}"))
+}
+
 pub fn run_client(cli: Cli) -> Result<(), CliError> {
     wrapper::ensure_tmux_available().map_err(target)?;
     let global = cli.global;
@@ -150,6 +156,11 @@ pub fn run_client(cli: Cli) -> Result<(), CliError> {
     match command {
         SessionCommand::CreateSession(args) => {
             let command = required(args.command, "command")?;
+            if command.trim().is_empty() {
+                return Err(CliError::Param(
+                    "--command must not be empty or whitespace-only".to_string(),
+                ));
+            }
             let current =
                 std::env::current_dir().map_err(|err| CliError::Other(err.to_string()))?;
             let cwd = current
@@ -161,10 +172,20 @@ pub fn run_client(cli: Cli) -> Result<(), CliError> {
             let session_id = SessionId::new();
 
             wrapper::create_session(&session_id.0, &command, &cwd_str).map_err(target)?;
-            wrapper::set_session_option(&session_id.0, wrapper::OPTION_COMMAND, &command)
-                .map_err(target)?;
-            wrapper::set_session_option(&session_id.0, wrapper::OPTION_CWD, &cwd_str)
-                .map_err(target)?;
+            if !wrapper::set_session_option(&session_id.0, wrapper::OPTION_COMMAND, &command)
+                .map_err(target)?
+            {
+                return Err(immediate_exit_error(&command));
+            }
+            if !wrapper::set_session_option(&session_id.0, wrapper::OPTION_CWD, &cwd_str)
+                .map_err(target)?
+            {
+                return Err(immediate_exit_error(&command));
+            }
+            std::thread::sleep(IMMEDIATE_EXIT_CHECK_DELAY);
+            if !wrapper::session_exists(&session_id.0).map_err(target)? {
+                return Err(immediate_exit_error(&command));
+            }
             print_output(
                 &global,
                 &CreateSessionOutput {

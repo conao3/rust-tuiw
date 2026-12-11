@@ -391,12 +391,39 @@ pub fn screen_of(output: &Output) -> String {
     }
 }
 
-impl Drop for TmuxTestEnv {
-    fn drop(&mut self) {
+impl TmuxTestEnv {
+    fn real_tmux_quiet(&self, args: &[&str]) -> Option<Output> {
         let mut cmd = Command::new(&harness().real_tmux);
         self.apply_env(&mut cmd);
-        cmd.args(["-L", &self.socket, "kill-server"]);
-        let _ = output_within(cmd, CHILD_DEADLINE);
-        let _ = fs::remove_dir_all(&self.temp_dir);
+        cmd.args(["-L", &self.socket]).args(args);
+        output_within(cmd, CHILD_DEADLINE).ok()
+    }
+}
+
+impl Drop for TmuxTestEnv {
+    fn drop(&mut self) {
+        let _ = self.real_tmux_quiet(&["kill-server"]);
+        // kill-server returns before the server and the programs in its panes
+        // have exited (a shell may still write $HOME/.bash_history), so wait for
+        // the server to be gone and retry the removal.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let stopped = self.real_tmux_quiet(&["list-sessions"]).is_none_or(|out| {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                stderr.contains("no server running") || stderr.contains("error connecting to")
+            });
+            if stopped {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for _ in 0..50 {
+            match fs::remove_dir_all(&self.temp_dir) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => break,
+            }
+        }
     }
 }

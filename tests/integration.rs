@@ -470,6 +470,9 @@ fn create_session_true_command_exits_254() {
 #[test]
 fn create_session_bash_succeeds_five_times() {
     let env = TmuxTestEnv::new();
+    // Keep the server up: deleting its last session makes it exit, and a
+    // create-session during that shutdown gets "server exited unexpectedly".
+    env.create("sleep 30");
     for i in 0..5 {
         let id = env.create("bash");
         let screen = env.run(&["session", "get-screen", "--session-id", &id]);
@@ -797,12 +800,19 @@ fn wait_for_screen_only_new_waits_for_output_after_the_call() {
         "session",
         "create-session",
         "--command",
-        "sh",
+        "env PS1=TUIW_PROMPT_ sh",
         "--cwd",
         &env.temp_dir().to_string_lossy(),
     ]);
     let id = session_id_of(&create);
     let mark = "ONLYNEW_MARK";
+
+    // Send only once sh shows its prompt; input typed earlier is echoed by
+    // the tty and the output then lands on the prompt line.
+    assert_success(
+        &wait_contains(&env, &id, "TUIW_PROMPT_", "10000"),
+        "wait for the sh prompt",
+    );
 
     // The command prints its output only once the test creates `stop`, so the
     // test controls when the output line appears.

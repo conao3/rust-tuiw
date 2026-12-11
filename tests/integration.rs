@@ -159,9 +159,8 @@ fn invalid_session_ids_exit_252_without_affecting_live_session() {
         .to_string();
 
     let prefix = live_id[..4].to_string();
-    let uppercase = live_id.to_uppercase();
     let too_long = format!("{live_id}0");
-    let invalid_ids = ["", prefix.as_str(), uppercase.as_str(), too_long.as_str()];
+    let invalid_ids = ["", prefix.as_str(), "DEADBEEF", too_long.as_str()];
 
     for bad_id in invalid_ids {
         for args in [

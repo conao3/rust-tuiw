@@ -73,7 +73,7 @@ tuiw session create-session --command vim --cwd /path/to/project | jq -r .Sessio
 
 #### 2. List Sessions
 
-View all active tuiw sessions:
+List active sessions created by `tuiw` (tmux sessions named `tuiw-` plus an 8-character lowercase hex session ID that carry both `@tuiw_command` and `@tuiw_cwd` options; other tmux sessions are skipped):
 
 ```bash
 tuiw session list-sessions
@@ -159,7 +159,7 @@ tuiw session delete-session --session-id 2a638ef5
 
 - `--output json|text|table` (default `json`) shapes the output. Output keys are PascalCase.
 - `help` works at every level: `tuiw help`, `tuiw session help`, `tuiw session send-keys help`. `--debug` prints the parsed parameters to stderr. `--version` prints the version.
-- Exit codes: 0 on success, 252 for a syntax or parameter error, 254 when tmux or the target fails (session not found, missing working directory, tmux error), 255 for other failures.
+- Exit codes: 0 on success, 252 for a syntax or parameter error, 254 when tmux or the target fails (`tmux` not found in `PATH`, session not found, missing working directory, `create-session` command exited immediately, `wait-for-screen` timeout, session ends during `wait-for-screen`, or another tmux error), 255 for other failures.
 
 ### Example: Automating vim
 
@@ -193,8 +193,8 @@ tuiw session delete-session --session-id "$SESSION_ID"
 - Special keys like Escape should be sent with `--no-newline`
 
 **tmux not found:**
-- Ensure tmux is installed and in PATH
-- On NixOS, use `nix develop` or run with `steam-run tuiw`
+- Every `session` subcommand checks `PATH` for an executable `tmux` and exits with code 254 and the message `tmux not found in PATH; install tmux (apt install tmux, brew install tmux, or nix profile install nixpkgs#tmux)` (`help` and `--version` work without tmux)
+- On NixOS, use `nix develop`
 
 ## Architecture
 

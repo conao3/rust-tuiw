@@ -16,10 +16,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: stable
-          components: rustfmt
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
       - run: cargo fmt --check
 
   clippy:
@@ -29,10 +27,8 @@ jobs:
     needs: [fmt-check]
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: stable
-          components: clippy
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
       - uses: actions/cache@v6.1.0
         with:
           path: |
@@ -40,9 +36,9 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cargo-clippy-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-clippy-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-clippy-
+            ${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-clippy-
             ${{ runner.os }}-cargo-
       - run: cargo clippy --all-targets --all-features -- -D warnings
 
@@ -55,13 +51,22 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        rust: [stable, nightly]
-    continue-on-error: ${{ matrix.rust == 'nightly' }}
+        toolchain: [pinned, nightly]
+    continue-on-error: ${{ matrix.toolchain == 'nightly' }}
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain == 'nightly' && 'nightly' || '' }}
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ matrix.rust }}
+      - name: Install the Rust toolchain
+        if: matrix.toolchain == 'pinned'
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+      - name: Install the nightly Rust toolchain
+        if: matrix.toolchain == 'nightly'
+        run: |
+          rustup toolchain install nightly --profile minimal
+          rustup show active-toolchain
       - uses: actions/cache@v6.1.0
         with:
           path: |
@@ -69,10 +74,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-${{ matrix.rust }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-${{ matrix.rust }}-cargo-test-
-            ${{ runner.os }}-${{ matrix.rust }}-cargo-
+            ${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-test-
+            ${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-
             ${{ runner.os }}-cargo-
       - name: Install tmux (Linux)
         if: runner.os == 'Linux'
@@ -90,10 +95,8 @@ jobs:
     needs: [test]
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: stable
-          components: llvm-tools-preview
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
       - uses: actions/cache@v6.1.0
         with:
           path: |
@@ -101,9 +104,9 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cargo-coverage-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-coverage-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-coverage-
+            ${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-coverage-
             ${{ runner.os }}-cargo-
       - name: Install tmux (Linux)
         if: runner.os == 'Linux'

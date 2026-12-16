@@ -50,6 +50,9 @@ fn shell_single_quote(s: &str) -> String {
 fn wrapper_script(real_tmux: &Path) -> String {
     format!(
         r#"#!/bin/sh
+: "${{TMUX_TMPDIR:?isolated tmux directory required}}"
+: "${{TUIW_TEST_SOCKET:?isolated tmux socket required}}"
+unset TMUX TMUX_PANE
 if [ -n "${{TUIW_TEST_FAIL_CMD:-}}" ] && [ "$1" = "$TUIW_TEST_FAIL_CMD" ]; then
   count_file="$TUIW_TEST_STATE_DIR/calls-$1"
   n=0
@@ -61,7 +64,7 @@ if [ -n "${{TUIW_TEST_FAIL_CMD:-}}" ] && [ "$1" = "$TUIW_TEST_FAIL_CMD" ]; then
     exit 1
   fi
 fi
-exec {} -L "$TUIW_TEST_SOCKET" "$@"
+exec {} -f /dev/null -L "$TUIW_TEST_SOCKET" "$@"
 "#,
         shell_single_quote(&real_tmux.to_string_lossy())
     )
@@ -314,7 +317,7 @@ impl TmuxTestEnv {
     pub fn tmux(&self, args: &[&str]) -> Output {
         let mut cmd = Command::new(&harness().real_tmux);
         self.apply_env(&mut cmd);
-        cmd.args(["-L", &self.socket]).args(args);
+        cmd.args(["-f", "/dev/null", "-L", &self.socket]).args(args);
         output_with_deadline(cmd, &format!("tmux {args:?}"))
     }
 
@@ -395,7 +398,7 @@ impl TmuxTestEnv {
     fn real_tmux_quiet(&self, args: &[&str]) -> Option<Output> {
         let mut cmd = Command::new(&harness().real_tmux);
         self.apply_env(&mut cmd);
-        cmd.args(["-L", &self.socket]).args(args);
+        cmd.args(["-f", "/dev/null", "-L", &self.socket]).args(args);
         output_within(cmd, CHILD_DEADLINE).ok()
     }
 }

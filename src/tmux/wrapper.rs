@@ -119,80 +119,64 @@ fn is_no_server_stderr(stderr: &str) -> bool {
             && stderr.contains("(No such file or directory)"))
 }
 
-pub fn set_session_option(session_id: &str, name: &str, value: &str) -> Result<bool> {
+pub fn set_session_metadata(session_id: &str, command: &str, cwd: &str) -> Result<bool> {
     let target = to_exact_pane_target(session_id);
-    let value = escape_trailing_semicolon(value);
+    let command = escape_trailing_semicolon(command);
+    let cwd = escape_trailing_semicolon(cwd);
     let output = Command::new("tmux")
-        .args(["set-option", "-t", &target, "--", name, value.as_ref()])
+        .args([
+            "set-option",
+            "-t",
+            &target,
+            "--",
+            OPTION_COMMAND,
+            &command,
+            ";",
+        ])
+        .args(["set-option", "-t", &target, "--", OPTION_CWD, &cwd])
         .output()
         .context("failed to execute tmux set-option")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if is_missing_session_stderr(&stderr) {
-            return Ok(false);
-        }
-        anyhow::bail!("tmux set-option failed: {}", stderr);
-    }
-
-    Ok(true)
+    target_outcome(output, "set-option").map(|output| output.is_some())
 }
 
-pub fn get_session_option(session_id: &str, name: &str) -> Result<Option<String>> {
-    let target = to_exact_pane_target(session_id);
-    let output = Command::new("tmux")
-        .args(["show-options", "-t", &target, "-v", name])
-        .output()
-        .context("failed to execute tmux show-options")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if is_missing_session_stderr(&stderr) {
-            return Ok(None);
-        }
-        if stderr.contains("invalid option") || stderr.contains("unknown option") {
-            return Ok(Some(String::new()));
-        }
-        anyhow::bail!("tmux show-options failed: {}", stderr);
-    }
-
-    if output.stdout.is_empty() && !session_exists(session_id)? {
-        return Ok(None);
-    }
-
-    let stdout = String::from_utf8(output.stdout)
-        .context("failed to parse tmux show-options output as UTF-8")?;
-    let value = stdout.strip_suffix('\n').unwrap_or(&stdout);
-    Ok(Some(value.to_string()))
-}
-
-pub fn send_keys(session_id: &str, keys: &str) -> Result<()> {
-    send_input(session_id, keys, false)
-}
-
-pub fn send_text(session_id: &str, text: &str) -> Result<()> {
-    send_input(session_id, text, true)
-}
-
-fn send_input(session_id: &str, input: &str, literal: bool) -> Result<()> {
+pub fn send_input(session_id: &str, keys: &[String], literal: bool, newline: bool) -> Result<()> {
     let target = to_exact_pane_target(session_id);
     let mut command = Command::new("tmux");
     command.args(["send-keys", "-t", &target]);
     if literal {
         command.arg("-l");
     }
-    let input = escape_trailing_semicolon(input);
+    command.arg("--").args(
+        keys.iter()
+            .map(|key| escape_trailing_semicolon(key).into_owned()),
+    );
+    if newline && literal {
+        command.args([";", "send-keys", "-t", &target, "--", "Enter"]);
+    } else if newline {
+        command.arg("Enter");
+    }
     let output = command
-        .args(["--", input.as_ref()])
         .output()
         .context("failed to execute tmux send-keys")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("tmux send-keys failed: {}", stderr);
+    if target_outcome(output, "send-keys")?.is_none() {
+        anyhow::bail!("session not found: {session_id}");
     }
-
     Ok(())
+}
+
+/// Distinguish a missing target from real errors (for example socket permissions).
+fn target_outcome(
+    output: std::process::Output,
+    operation: &str,
+) -> Result<Option<std::process::Output>> {
+    if output.status.success() {
+        return Ok(Some(output));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if is_missing_session_stderr(&stderr) {
+        return Ok(None);
+    }
+    anyhow::bail!("tmux {operation} failed: {}", stderr.trim_end());
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -220,15 +204,9 @@ pub fn capture_pane(session_id: &str, options: CaptureOptions) -> Result<String>
         .output()
         .context("failed to execute tmux capture-pane")?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("tmux capture-pane failed: {}", stderr);
-    }
-
-    let stdout = String::from_utf8(output.stdout)
-        .context("failed to parse tmux capture-pane output as UTF-8")?;
-
-    Ok(stdout)
+    let output = target_outcome(output, "capture-pane")?
+        .with_context(|| format!("session not found: {session_id}"))?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// One consistent snapshot of a pane for `wait-for-screen`.
@@ -250,31 +228,33 @@ pub enum WaitCaptureError {
 /// Captures the visible screen and the joined scrollback in one tmux command
 /// sequence. tmux runs the commands of one sequence back to back without reading
 /// pane output in between, so both parts describe the same pane state.
-pub fn capture_for_wait(session_id: &str) -> std::result::Result<WaitCapture, WaitCaptureError> {
+pub fn capture_for_wait(
+    session_id: &str,
+    needs_history: bool,
+) -> std::result::Result<WaitCapture, WaitCaptureError> {
     let target = to_exact_pane_target(session_id);
     let separator = format!("tuiw-capture-separator-{}", uuid::Uuid::new_v4().simple());
-    let output = Command::new("tmux")
-        .args(["capture-pane", "-p", "-t", &target, ";"])
-        .args(["display-message", "-p", "-t", &target, &separator, ";"])
-        .args(["capture-pane", "-p", "-t", &target, "-S", "-", "-J"])
+    let mut command = Command::new("tmux");
+    command.args(["capture-pane", "-p", "-t", &target]);
+    if needs_history {
+        command
+            .args([";", "display-message", "-p", "-t", &target, &separator, ";"])
+            .args(["capture-pane", "-p", "-t", &target, "-S", "-", "-J"]);
+    }
+    let output = command
         .output()
         .context("failed to execute tmux capture-pane")
         .map_err(WaitCaptureError::Other)?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if is_missing_session_stderr(&stderr) {
-            return Err(WaitCaptureError::SessionGone);
-        }
-        return Err(WaitCaptureError::Other(anyhow::anyhow!(
-            "tmux capture-pane failed: {}",
-            stderr
-        )));
+    let output = target_outcome(output, "capture-pane")
+        .map_err(WaitCaptureError::Other)?
+        .ok_or(WaitCaptureError::SessionGone)?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !needs_history {
+        return Ok(WaitCapture {
+            visible: stdout.into_owned(),
+            joined: String::new(),
+        });
     }
-
-    let stdout = String::from_utf8(output.stdout)
-        .context("failed to parse tmux capture-pane output as UTF-8")
-        .map_err(WaitCaptureError::Other)?;
     let (visible, joined) = split_wait_capture(&stdout, &separator).ok_or_else(|| {
         WaitCaptureError::Other(anyhow::anyhow!(
             "tmux capture-pane output has no separator line"
@@ -295,19 +275,13 @@ fn split_wait_capture<'a>(stdout: &'a str, separator: &str) -> Option<(&'a str, 
     Some((&stdout[..visible.len() + 1], joined))
 }
 
-pub fn kill_session(session_id: &str) -> Result<()> {
+pub fn kill_session(session_id: &str) -> Result<bool> {
     let target = to_exact_session_target(session_id);
     let output = Command::new("tmux")
         .args(["kill-session", "-t", &target])
         .output()
         .context("failed to execute tmux kill-session")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("tmux kill-session failed: {}", stderr);
-    }
-
-    Ok(())
+    target_outcome(output, "kill-session").map(|output| output.is_some())
 }
 
 pub fn session_exists(session_id: &str) -> Result<bool> {
@@ -316,35 +290,141 @@ pub fn session_exists(session_id: &str) -> Result<bool> {
         .args(["has-session", "-t", &target])
         .output()
         .context("failed to execute tmux has-session")?;
-
-    Ok(output.status.success())
+    target_outcome(output, "has-session").map(|output| output.is_some())
 }
 
-pub fn list_sessions() -> Result<Vec<String>> {
-    let output = Command::new("tmux")
-        .args(["list-sessions", "-F", "#{session_name}"])
-        .output()
-        .context("failed to execute tmux list-sessions")?;
+#[derive(Debug)]
+pub struct SessionMetadata {
+    pub id: String,
+    pub command: String,
+    pub cwd: String,
+}
 
-    if !output.status.success() {
+#[derive(Debug)]
+pub struct SessionDetails {
+    pub metadata: SessionMetadata,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Build records from tmux formats without interpreting metadata as a format
+/// again. The random delimiter preserves tabs, newlines, and whitespace in values.
+fn session_format(separator: &str, dimensions: bool) -> String {
+    let mut fields = vec!["#{session_name}", "#{@tuiw_command}", "#{@tuiw_cwd}"];
+    if dimensions {
+        fields.extend(["#{window_width}", "#{window_height}"]);
+    }
+    fields.push("");
+    fields.join(separator)
+}
+
+fn parse_session_records<'a, const N: usize>(
+    mut stdout: &'a str,
+    separator: &str,
+) -> Result<Vec<[&'a str; N]>> {
+    let mut records = Vec::new();
+    while !stdout.is_empty() {
+        let mut record = [""; N];
+        for field in &mut record {
+            (*field, stdout) = stdout
+                .split_once(separator)
+                .context("tmux session output has a missing field separator")?;
+        }
+        stdout = stdout
+            .strip_prefix('\n')
+            .context("tmux session output has an invalid record boundary")?;
+        records.push(record);
+    }
+    Ok(records)
+}
+
+fn metadata(name: &str, command: &str, cwd: &str) -> Option<SessionMetadata> {
+    let id = name
+        .strip_prefix("tuiw-")
+        .filter(|id| is_valid_session_id(id))?;
+    Some(SessionMetadata {
+        id: id.to_string(),
+        command: command.to_string(),
+        cwd: cwd.to_string(),
+    })
+}
+
+pub fn list_sessions() -> Result<Vec<SessionMetadata>> {
+    let separator = format!("<tuiw-{}>", uuid::Uuid::new_v4().simple());
+    let format = session_format(&separator, false);
+    let mut retried = false;
+    let output = loop {
+        let output = Command::new("tmux")
+            .args(["list-sessions", "-F", &format])
+            .output()
+            .context("failed to execute tmux list-sessions")?;
+        if output.status.success() {
+            break output;
+        }
+
         let stderr = String::from_utf8_lossy(&output.stderr);
         if is_no_server_stderr(&stderr) {
             return Ok(Vec::new());
         }
-        anyhow::bail!("tmux list-sessions failed: {}", stderr);
-    }
+        if !retried && stderr.trim() == "server exited unexpectedly" {
+            retried = true;
+            std::thread::sleep(NEW_SESSION_RETRY_PAUSE);
+        } else {
+            anyhow::bail!("tmux list-sessions failed: {}", stderr.trim_end());
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let records = parse_session_records::<3>(&stdout, &separator)?;
+    Ok(records
+        .into_iter()
+        .filter_map(|[name, command, cwd]| metadata(name, command, cwd))
+        .collect())
+}
 
-    let stdout = String::from_utf8(output.stdout)
-        .context("failed to parse tmux list-sessions output as UTF-8")?;
+pub fn describe_session(session_id: &str) -> Result<Option<SessionDetails>> {
+    let separator = format!("<tuiw-{}>", uuid::Uuid::new_v4().simple());
+    let format = session_format(&separator, true);
+    let target = to_exact_pane_target(session_id);
+    let output = Command::new("tmux")
+        .args(["display-message", "-p", "-t", &target, &format])
+        .output()
+        .context("failed to execute tmux display-message")?;
+    let Some(output) = target_outcome(output, "display-message")? else {
+        return Ok(None);
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let records = parse_session_records::<5>(&stdout, &separator)?;
+    let [[name, command, cwd, width, height]] = records.as_slice() else {
+        anyhow::bail!("tmux display-message returned an unexpected number of records");
+    };
+    // On some tmux versions display-message succeeds with empty format values
+    // for a vanished target. Do not resolve that to another session.
+    let Some(metadata) = metadata(name, command, cwd).filter(|metadata| metadata.id == session_id)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(SessionDetails {
+        metadata,
+        width: width.parse().context("invalid tmux window width")?,
+        height: height.parse().context("invalid tmux window height")?,
+    }))
+}
 
-    let session_ids: Vec<String> = stdout
-        .lines()
-        .filter_map(|line| line.strip_prefix("tuiw-"))
-        .filter(|id| is_valid_session_id(id))
-        .map(|s| s.to_string())
-        .collect();
-
-    Ok(session_ids)
+pub fn resize_session(session_id: &str, width: u16, height: u16) -> Result<bool> {
+    let target = to_exact_pane_target(session_id);
+    let output = Command::new("tmux")
+        .args([
+            "resize-window",
+            "-t",
+            &target,
+            "-x",
+            &width.to_string(),
+            "-y",
+            &height.to_string(),
+        ])
+        .output()
+        .context("failed to execute tmux resize-window")?;
+    target_outcome(output, "resize-window").map(|output| output.is_some())
 }
 
 #[cfg(test)]

@@ -127,6 +127,92 @@ fn create_session_missing_cwd_exits_254() {
 }
 
 #[test]
+fn create_session_rejects_a_non_directory_cwd() {
+    let env = TmuxTestEnv::new();
+    let path = env.temp_dir().join("regular-file");
+    std::fs::write(&path, "").unwrap();
+    let output = env.run(&[
+        "session",
+        "create-session",
+        "--command",
+        "sleep 30",
+        "--cwd",
+        path.to_str().unwrap(),
+    ]);
+    assert_exit(&output, 254, "create with a file for --cwd");
+    assert_output(
+        &output,
+        stderr_of(&output).contains("not a directory"),
+        "cwd diagnostic",
+    );
+    assert!(list(&env).sessions.is_empty());
+}
+
+#[test]
+fn parameter_errors_take_precedence_over_missing_tmux() {
+    let env = TmuxTestEnv::new();
+    let empty_dir = env.temp_dir().join("empty-path");
+    std::fs::create_dir(&empty_dir).unwrap();
+    for (args, parameter) in [
+        (
+            vec!["get-screen", "--session-id", "INVALID"],
+            "--session-id",
+        ),
+        (vec!["create-session"], "--command"),
+        (
+            vec![
+                "resize-session",
+                "--session-id",
+                "12345678",
+                "--width",
+                "10",
+            ],
+            "--height",
+        ),
+        (
+            vec![
+                "wait-for-screen",
+                "--session-id",
+                "12345678",
+                "--contains",
+                "",
+            ],
+            "--contains",
+        ),
+    ] {
+        let mut cmd = env.command();
+        cmd.env("PATH", &empty_dir).arg("session").args(args);
+        let output = output_with_deadline(cmd, "invalid tuiw arguments without tmux");
+        assert_exit(&output, 252, "invalid parameters without tmux");
+        assert_output(
+            &output,
+            stderr_of(&output).contains(parameter),
+            "parameter diagnostic",
+        );
+    }
+}
+
+#[test]
+fn delete_session_reports_tmux_errors_without_relabeling_them() {
+    let env = TmuxTestEnv::new();
+    let id = env.create("sleep 30");
+    let diagnostic = "error connecting to /synthetic (Permission denied)";
+    let output = env.run_failing(
+        &["session", "delete-session", "--session-id", &id],
+        "kill-session",
+        diagnostic,
+        None,
+    );
+    assert_exit(&output, 254, "failed delete");
+    assert_output(
+        &output,
+        stderr_of(&output).contains(diagnostic),
+        "keep tmux diagnostic",
+    );
+    assert!(list(&env).ids().contains(&id));
+}
+
+#[test]
 fn missing_tmux_in_path_exits_254_with_install_hint() {
     let env = TmuxTestEnv::new();
     let empty_dir = env.temp_dir().join("empty-path");
@@ -617,6 +703,96 @@ fn create_session_kills_its_session_when_an_option_write_fails() {
     );
     let listing = list(&env);
     listing.check(listing.sessions.is_empty(), "no session should be listed");
+}
+
+#[test]
+fn describe_session_and_resize_report_active_window_dimensions() {
+    let env = TmuxTestEnv::new();
+    let command = "sleep 30 # literal #{window_width}\n\t# second line";
+    let id = env.create(command);
+    let other = env.create("sleep 30");
+    let describe = |id: &str| env.run(&["session", "describe-session", "--session-id", id]);
+    let before = describe(&id);
+    assert_success(&before, "describe before resize");
+    let before = json_of(&before);
+    let other_before = json_of(&describe(&other));
+    let resize = env.run(&[
+        "session",
+        "resize-session",
+        "--session-id",
+        &id,
+        "--width",
+        "67",
+        "--height",
+        "19",
+    ]);
+    assert_success(&resize, "resize");
+    assert!(resize.stdout.is_empty());
+    let after = describe(&id);
+    assert_success(&after, "describe after resize");
+    assert_eq!(
+        json_of(&after),
+        serde_json::json!({
+            "SessionId": id, "Command": command, "Cwd": before["Cwd"],
+            "Width": 67, "Height": 19
+        })
+    );
+    assert_eq!(json_of(&describe(&other)), other_before);
+    assert_exit(
+        &env.run(&[
+            "session",
+            "resize-session",
+            "--session-id",
+            &id,
+            "--width",
+            "0",
+            "--height",
+            "19",
+        ]),
+        252,
+        "resize with zero width",
+    );
+    assert_success(
+        &env.run(&["session", "delete-session", "--session-id", &id]),
+        "delete",
+    );
+    assert_exit(
+        &describe(&id),
+        254,
+        "describe missing exact session with another session alive",
+    );
+    assert_exit(
+        &env.run(&[
+            "session",
+            "resize-session",
+            "--session-id",
+            &id,
+            "--width",
+            "67",
+            "--height",
+            "19",
+        ]),
+        254,
+        "resize missing exact session",
+    );
+}
+
+#[test]
+fn get_screen_and_wait_distinguish_colored_and_plain_captures() {
+    let env = TmuxTestEnv::new();
+    let id = env.create(
+        r#"printf '\033[31mCOLOR-\347\224\273\351\235\242\033[0m normal\n'; exec sleep 30"#,
+    );
+    let needle = "COLOR-画面 normal";
+    let ready = wait_contains(&env, &id, needle, "5000");
+    let plain = screen_of(&ready);
+    assert!(plain.contains(needle));
+    assert!(!plain.contains('\x1b'));
+    let colored = screen_of(&env.run(&["session", "get-screen", "--session-id", &id]));
+    assert!(colored.contains("\x1b[31mCOLOR-画面"), "{colored:?}");
+    let stripped =
+        screen_of(&env.run(&["session", "get-screen", "--session-id", &id, "--no-color"]));
+    assert_eq!(stripped, plain);
 }
 
 #[test]

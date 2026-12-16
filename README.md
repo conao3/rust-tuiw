@@ -18,7 +18,7 @@ rust-tuiw is a simple CLI wrapper around tmux that enables headless interaction 
 
 ### Prerequisites
 
-- Rust toolchain (1.91.1 or later)
+- Rust toolchain (see `rust-toolchain.toml` for the pinned version)
 - tmux
 - NixOS users: Use `nix develop` for development environment
 
@@ -47,7 +47,7 @@ cargo build --release
 
 ### Basic Usage
 
-tuiw takes arguments in the AWS CLI grammar: `tuiw [global options] session <subcommand> [--parameter value ...]`. Every parameter is named (`--kebab-case`), booleans come in `--flag` / `--no-flag` pairs, and a value starting with `file://` is read from that file (`file:///dev/stdin` reads stdin).
+tuiw takes arguments in the AWS CLI grammar: `tuiw [global options] session <subcommand> [--parameter value ...]`. Every parameter is named (`--kebab-case`), booleans come in `--flag` / `--no-flag` pairs, and file-enabled string parameters such as `--command` and `--cwd` read a value starting with `file://` from that file (`file:///dev/stdin` reads stdin). `--text` and `--contains` always take literal strings.
 
 #### 1. Create a Session
 
@@ -73,14 +73,14 @@ tuiw session create-session --command vim --cwd /path/to/project | jq -r .Sessio
 
 #### 2. List Sessions
 
-List active sessions created by `tuiw` (tmux sessions named `tuiw-` plus an 8-character lowercase hex session ID that carry both `@tuiw_command` and `@tuiw_cwd` options; other tmux sessions are skipped):
+List active tmux sessions whose names match `tuiw-` followed by an 8-character lowercase hex ID. Other session names are skipped:
 
 ```bash
 tuiw session list-sessions
 tuiw session list-sessions --output text
 ```
 
-Each entry of `Sessions` has `SessionId`, `Command` and `Cwd`.
+Each entry of `Sessions` has `SessionId`, `Command` and `Cwd`. If a matching session was created outside `tuiw` and has no metadata, `Command` and `Cwd` are empty.
 
 #### 3. Send Keys
 
@@ -108,7 +108,7 @@ tuiw session send-keys --session-id 2a638ef5 --keys Escape --no-newline
 
 #### 4. View Screen
 
-Capture the current screen content with colors (default). The screen is in `Screen`:
+Capture the current screen content with colors (default). The screen is in `Screen`. Invalid UTF-8 bytes in tmux screen output are replaced with the Unicode replacement character rather than failing the whole capture:
 
 ```bash
 tuiw session get-screen --session-id 2a638ef5 | jq -r .Screen
@@ -129,7 +129,7 @@ tuiw session get-screen --session-id 2a638ef5 --join-lines --no-color | jq -r .S
 
 #### 5. Wait for Screen
 
-Wait until the session screen contains a literal substring (`--contains`), stays unchanged for a duration (`--idle-ms`), or both, up to `--timeout-ms` (default 10000 ms):
+Wait until the session screen contains a non-empty literal substring (`--contains`), stays unchanged for a duration (`--idle-ms`), or both, up to `--timeout-ms` (default 10000 ms):
 
 ```bash
 tuiw session wait-for-screen --session-id 2a638ef5 --contains READY --timeout-ms 5000
@@ -147,7 +147,18 @@ tuiw session wait-for-screen --session-id 2a638ef5 --contains "tests passed" --o
 
 On success, `wait-for-screen` prints `SessionId` and `Screen`, like `get-screen`, but `Screen` has the colors stripped. `Screen` is the visible screen of the same capture that satisfied the conditions; when `--contains` matched only in the scrollback, `Screen` does not show the text. `Screen` keeps wrapped lines split, so text that a soft wrap splits shows with a line break in it. On timeout, it exits with code 254 and prints `wait-for-screen timed out after <ms> ms` and the last visible screen to stderr. When the session ends while waiting, it exits with code 254 and prints `wait-for-screen stopped because session <id> ended` and the last visible screen to stderr.
 
-#### 6. Close Session
+#### 6. Inspect and Resize a Session
+
+Use `describe-session` to get `SessionId`, `Command`, `Cwd`, `Width`, and `Height` for one session. Width and height are the active tmux window's columns and rows.
+
+```bash
+tuiw session describe-session --session-id 2a638ef5
+tuiw session resize-session --session-id 2a638ef5 --width 120 --height 40
+```
+
+Both dimensions are required and must be between 1 and 1000. Resize uses tmux's manual window size and prints nothing on success; use `describe-session` to read the resulting size. If the window is shared with another tmux session, that session sees the same resized window.
+
+#### 7. Close Session
 
 Terminate a session:
 
@@ -193,7 +204,7 @@ tuiw session delete-session --session-id "$SESSION_ID"
 - Special keys like Escape should be sent with `--no-newline`
 
 **tmux not found:**
-- Every `session` subcommand checks `PATH` for an executable `tmux` and exits with code 254 and the message `tmux not found in PATH; install tmux (apt install tmux, brew install tmux, or nix profile install nixpkgs#tmux)` (`help` and `--version` work without tmux)
+- After validating parameters, every `session` subcommand checks `PATH` for an executable `tmux` and exits with code 254 and the message `tmux not found in PATH; install tmux (apt install tmux, brew install tmux, or nix profile install nixpkgs#tmux)` (`help` and `--version` work without tmux)
 - On NixOS, use `nix develop`
 
 ## Architecture
@@ -233,7 +244,7 @@ tuiw is a simple CLI wrapper around tmux. Each tuiw session corresponds to a tmu
 
 - Session IDs are 8-character hexadecimal strings (derived from UUID)
 - tmux session names follow the pattern `tuiw-{session_id}`
-- Session metadata (command, cwd) is stored in the tmux session options `@tuiw_command` and `@tuiw_cwd`
+- Session metadata (command, cwd) is stored in the tmux session options `@tuiw_command` and `@tuiw_cwd`, not in a separate config or state file
 - Sessions persist until explicitly closed or tmux server is stopped
 - Multiple TUI applications can run simultaneously in separate sessions
 

@@ -33,6 +33,10 @@ pub enum SessionCommand {
     CreateSession(CreateSessionArgs),
     /// List tuiw sessions
     ListSessions(ListSessionsArgs),
+    /// Show a session's metadata and active-window dimensions
+    DescribeSession(SessionTargetArgs),
+    /// Resize the active window of a session
+    ResizeSession(ResizeSessionArgs),
     /// Send keys to a session
     SendKeys(SendKeysArgs),
     /// Capture the current screen of a session
@@ -44,7 +48,7 @@ pub enum SessionCommand {
     /// timeout or when the session ends, and prints the last captured screen to stderr.
     WaitForScreen(WaitForScreenArgs),
     /// Kill a session
-    DeleteSession(DeleteSessionArgs),
+    DeleteSession(SessionTargetArgs),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -131,10 +135,22 @@ pub struct WaitForScreenArgs {
 }
 
 #[derive(Args, Debug, Clone)]
-pub struct DeleteSessionArgs {
+pub struct SessionTargetArgs {
     /// Session ID printed by create-session
     #[arg(long, value_name = "STRING", value_parser = parse_string)]
     pub session_id: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ResizeSessionArgs {
+    #[command(flatten)]
+    pub target: SessionTargetArgs,
+    /// New window width in columns (1-1000)
+    #[arg(long, value_name = "INTEGER", value_parser = clap::value_parser!(u16).range(1..=1000))]
+    pub width: Option<u16>,
+    /// New window height in rows (1-1000)
+    #[arg(long, value_name = "INTEGER", value_parser = clap::value_parser!(u16).range(1..=1000))]
+    pub height: Option<u16>,
 }
 
 #[derive(Serialize, Debug)]
@@ -149,6 +165,25 @@ pub struct SessionSummary {
     pub session_id: String,
     pub command: String,
     pub cwd: String,
+}
+
+impl From<wrapper::SessionMetadata> for SessionSummary {
+    fn from(meta: wrapper::SessionMetadata) -> Self {
+        Self {
+            session_id: meta.id,
+            command: meta.command,
+            cwd: meta.cwd,
+        }
+    }
+}
+
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "PascalCase")]
+pub struct DescribeSessionOutput {
+    #[serde(flatten)]
+    pub session: SessionSummary,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Serialize, Debug)]
@@ -194,6 +229,14 @@ fn target(err: anyhow::Error) -> CliError {
     CliError::Target(format!("{err:#}"))
 }
 
+fn ensure_tmux_available() -> Result<(), CliError> {
+    wrapper::ensure_tmux_available().map_err(target)
+}
+
+fn missing_session(session_id: &str) -> CliError {
+    CliError::Target(format!("session not found: {session_id}"))
+}
+
 fn print_output<T: Serialize>(global: &GlobalArgs, output: &T) -> Result<(), CliError> {
     let value = serde_json::to_value(output).map_err(|err| CliError::Other(err.to_string()))?;
     emit(global, &value);
@@ -215,13 +258,8 @@ fn finish_create_session(
     command: &str,
     cwd: &str,
 ) -> Result<(), CliError> {
-    for (name, value) in [
-        (wrapper::OPTION_COMMAND, command),
-        (wrapper::OPTION_CWD, cwd),
-    ] {
-        if !wrapper::set_session_option(session_id, name, value).map_err(target)? {
-            return Err(immediate_exit_error(command));
-        }
+    if !wrapper::set_session_metadata(session_id, command, cwd).map_err(target)? {
+        return Err(immediate_exit_error(command));
     }
     std::thread::sleep(IMMEDIATE_EXIT_CHECK_DELAY);
     if !wrapper::session_exists(session_id).map_err(target)? {
@@ -269,6 +307,10 @@ fn wait_for_screen(global: &GlobalArgs, args: WaitForScreenArgs) -> Result<(), C
             "--only-new requires --contains".to_string(),
         ));
     }
+    if args.contains.as_deref() == Some("") {
+        return Err(CliError::Param("--contains must not be empty".to_string()));
+    }
+    ensure_tmux_available()?;
     let timeout = Duration::from_millis(args.timeout_ms.unwrap_or(WAIT_DEFAULT_TIMEOUT_MS));
     let start = Instant::now();
     let mut last_visible: Option<String> = None;
@@ -276,11 +318,11 @@ fn wait_for_screen(global: &GlobalArgs, args: WaitForScreenArgs) -> Result<(), C
     let mut new_text = NewTextTracker::default();
 
     loop {
-        let capture = match wrapper::capture_for_wait(&session_id) {
+        let capture = match wrapper::capture_for_wait(&session_id, args.contains.is_some()) {
             Ok(capture) => capture,
             Err(wrapper::WaitCaptureError::SessionGone) => {
                 return Err(match last_visible {
-                    None => CliError::Target(format!("session not found: {session_id}")),
+                    None => missing_session(&session_id),
                     Some(screen) => CliError::Target(format!(
                         "wait-for-screen stopped because session {session_id} ended\n{screen}"
                     )),
@@ -331,7 +373,6 @@ fn wait_for_screen(global: &GlobalArgs, args: WaitForScreenArgs) -> Result<(), C
 }
 
 pub fn run_client(cli: Cli) -> Result<(), CliError> {
-    wrapper::ensure_tmux_available().map_err(target)?;
     let global = cli.global;
     let Command::Session(command) = cli.command;
     match command {
@@ -342,18 +383,24 @@ pub fn run_client(cli: Cli) -> Result<(), CliError> {
                     "--command must not be empty or whitespace-only".to_string(),
                 ));
             }
+            ensure_tmux_available()?;
             let current =
                 std::env::current_dir().map_err(|err| CliError::Other(err.to_string()))?;
             let cwd = current
                 .join(args.cwd.as_deref().unwrap_or("."))
                 .canonicalize()
                 .map_err(|err| CliError::Target(format!("--cwd: {err}")))?;
-            let cwd_str = cwd.to_string_lossy().to_string();
+            if !cwd.is_dir() {
+                return Err(CliError::Target("--cwd is not a directory".to_string()));
+            }
+            let cwd_str = cwd.to_str().ok_or_else(|| {
+                CliError::Target("--cwd does not resolve to a UTF-8 path".to_string())
+            })?;
 
             let session_id = SessionId::new();
 
-            wrapper::create_session(&session_id.0, &command, &cwd_str).map_err(target)?;
-            let result = finish_create_session(&global, &session_id.0, &command, &cwd_str);
+            wrapper::create_session(&session_id.0, &command, cwd_str).map_err(target)?;
+            let result = finish_create_session(&global, &session_id.0, &command, cwd_str);
             if result.is_err() {
                 // The ID was never printed, so nobody else can reach this session.
                 let _ = wrapper::kill_session(&session_id.0);
@@ -362,43 +409,50 @@ pub fn run_client(cli: Cli) -> Result<(), CliError> {
         }
         SessionCommand::SendKeys(args) => {
             let session_id = validated_session_id(args.session_id)?;
-            if let Some(text) = args.text {
-                wrapper::send_text(&session_id, &text).map_err(target)?;
-            } else {
-                for key in required(args.keys, "keys or --text")? {
-                    wrapper::send_keys(&session_id, &key).map_err(target)?;
-                }
-            }
-            if !args.no_newline {
-                wrapper::send_keys(&session_id, "Enter").map_err(target)?;
+            let (keys, literal) = match args.text {
+                Some(text) => (vec![text], true),
+                None => (required(args.keys, "keys or --text")?, false),
+            };
+            ensure_tmux_available()?;
+            wrapper::send_input(&session_id, &keys, literal, !args.no_newline).map_err(target)
+        }
+        SessionCommand::ListSessions(_) => {
+            ensure_tmux_available()?;
+            let sessions = wrapper::list_sessions()
+                .map_err(target)?
+                .into_iter()
+                .map(SessionSummary::from)
+                .collect();
+            print_output(&global, &ListSessionsOutput { sessions })
+        }
+        SessionCommand::DescribeSession(args) => {
+            let session_id = validated_session_id(args.session_id)?;
+            ensure_tmux_available()?;
+            let info = wrapper::describe_session(&session_id)
+                .map_err(target)?
+                .ok_or_else(|| missing_session(&session_id))?;
+            print_output(
+                &global,
+                &DescribeSessionOutput {
+                    session: info.metadata.into(),
+                    width: info.width,
+                    height: info.height,
+                },
+            )
+        }
+        SessionCommand::ResizeSession(args) => {
+            let session_id = validated_session_id(args.target.session_id)?;
+            let width = required(args.width, "width")?;
+            let height = required(args.height, "height")?;
+            ensure_tmux_available()?;
+            if !wrapper::resize_session(&session_id, width, height).map_err(target)? {
+                return Err(missing_session(&session_id));
             }
             Ok(())
         }
-        SessionCommand::ListSessions(_) => {
-            let session_ids = wrapper::list_sessions().map_err(target)?;
-            let mut sessions = Vec::with_capacity(session_ids.len());
-            for session_id in session_ids {
-                let Some(command) =
-                    wrapper::get_session_option(&session_id, wrapper::OPTION_COMMAND)
-                        .map_err(target)?
-                else {
-                    continue;
-                };
-                let Some(cwd) = wrapper::get_session_option(&session_id, wrapper::OPTION_CWD)
-                    .map_err(target)?
-                else {
-                    continue;
-                };
-                sessions.push(SessionSummary {
-                    session_id,
-                    command,
-                    cwd,
-                });
-            }
-            print_output(&global, &ListSessionsOutput { sessions })
-        }
         SessionCommand::GetScreen(args) => {
             let session_id = validated_session_id(args.session_id)?;
+            ensure_tmux_available()?;
             let screen = wrapper::capture_pane(
                 &session_id,
                 CaptureOptions {
@@ -413,11 +467,10 @@ pub fn run_client(cli: Cli) -> Result<(), CliError> {
         SessionCommand::WaitForScreen(args) => wait_for_screen(&global, args),
         SessionCommand::DeleteSession(args) => {
             let session_id = validated_session_id(args.session_id)?;
-            let exists = wrapper::session_exists(&session_id).map_err(target)?;
-            if !exists {
-                return Err(CliError::Target(format!("session not found: {session_id}")));
+            ensure_tmux_available()?;
+            if !wrapper::kill_session(&session_id).map_err(target)? {
+                return Err(missing_session(&session_id));
             }
-            wrapper::kill_session(&session_id).map_err(target)?;
             Ok(())
         }
     }

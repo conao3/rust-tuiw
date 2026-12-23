@@ -89,6 +89,20 @@ fn harness() -> &'static Harness {
     })
 }
 
+/// Writes an executable script. A test process forks children from
+/// several threads, and one that inherits the open descriptor blocks `execve`
+/// (`ETXTBSY`), so the file is written by a separate process.
+pub fn write_executable(path: &Path, content: &str) {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", r#"printf '%s' "$2" > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .arg(content);
+    assert_success(
+        &output_with_deadline(cmd, "write an executable"),
+        "write an executable",
+    );
+}
+
 /// Root for per-test directories. A short path keeps the tmux socket path below
 /// the `sun_path` limit on macOS, whose `TMPDIR` is long.
 fn temp_root() -> PathBuf {

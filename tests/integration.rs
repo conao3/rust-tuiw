@@ -2,7 +2,7 @@ mod common;
 
 use common::{
     TmuxTestEnv, assert_exit, assert_output, assert_success, describe, json_of,
-    output_with_deadline, screen_of, session_id_of,
+    output_with_deadline, screen_of, session_id_of, write_executable,
 };
 use std::collections::BTreeSet;
 use std::process::Output;
@@ -550,6 +550,70 @@ fn create_session_true_command_exits_254() {
         &output,
         stderr.contains("exited immediately") && stderr.contains("true"),
         "stderr should report immediate exit and command name",
+    );
+}
+
+/// Runs `create-session` on a server whose shell stays runnable (never blocked)
+/// for `hold` before it runs the command, as a shell starved of CPU time does.
+fn create_with_starved_shell(env: &TmuxTestEnv, command: &str, hold: Duration) -> Output {
+    let gate = env.temp_dir().join("gate");
+    let shell = env.temp_dir().join("starved-shell");
+    let script = format!(
+        "#!/bin/sh\nuntil [ -e '{}' ]; do :; done\nexec /bin/sh \"$@\"\n",
+        gate.display()
+    );
+    write_executable(&shell, &script);
+    let mut cmd = env.command();
+    cmd.args(["session", "create-session", "--command", command])
+        .env("SHELL", &shell);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(hold);
+            std::fs::write(&gate, "").expect("open the gate");
+        });
+        output_with_deadline(cmd, "create-session with a starved shell")
+    })
+}
+
+#[test]
+fn create_session_reports_immediate_exit_of_a_starved_command() {
+    for command in ["nonexistent-command-xyz", "true", "false"] {
+        let env = TmuxTestEnv::new();
+        let output = create_with_starved_shell(&env, command, Duration::from_millis(500));
+        assert_exit(&output, 254, &format!("create-session of {command}"));
+        assert_output(&output, output.stdout.is_empty(), "stdout should be empty");
+        assert_output(
+            &output,
+            stderr_of(&output).contains(&format!("command exited immediately: {command}")),
+            "stderr should report immediate exit and command name",
+        );
+        let listing = list(&env);
+        listing.check(listing.sessions.is_empty(), "no session should remain");
+    }
+}
+
+#[test]
+fn create_session_reports_immediate_exit_when_dead_panes_remain() {
+    let env = TmuxTestEnv::new();
+    env.create("sleep 30");
+    assert_success(
+        &env.tmux(&["set-option", "-g", "remain-on-exit", "on"]),
+        "set remain-on-exit",
+    );
+    let output = env.run(&["session", "create-session", "--command", "true"]);
+    assert_exit(&output, 254, "create-session with remain-on-exit");
+    let listing = list(&env);
+    listing.check(listing.sessions.len() == 1, "the dead pane should be gone");
+}
+
+#[test]
+fn create_session_accepts_a_command_that_never_blocks() {
+    let env = TmuxTestEnv::new();
+    let id = env.create("while :; do :; done");
+    let listing = list(&env);
+    listing.check(
+        listing.ids() == BTreeSet::from([id]),
+        "the session should be listed",
     );
 }
 

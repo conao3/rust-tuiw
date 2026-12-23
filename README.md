@@ -65,6 +65,8 @@ This prints the session ID (8 character hex format):
 }
 ```
 
+The command returns once the program waits for input or another event, or after 2 seconds if it stays busy. If the program exits before that, `create-session` fails with exit code 254 and leaves no session behind.
+
 You can also specify a working directory, and take the ID alone with `jq`:
 
 ```bash

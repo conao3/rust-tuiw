@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use std::process::Command;
 use std::time::Duration;
 
+use super::process;
 use crate::types::is_valid_session_id;
 
 pub const TMUX_NOT_FOUND_MESSAGE: &str = "tmux not found in PATH; install tmux (apt install tmux, brew install tmux, or nix profile install nixpkgs#tmux)";
@@ -284,13 +285,43 @@ pub fn kill_session(session_id: &str) -> Result<bool> {
     target_outcome(output, "kill-session").map(|output| output.is_some())
 }
 
-pub fn session_exists(session_id: &str) -> Result<bool> {
-    let target = to_exact_session_target(session_id);
+/// What the command of a new session is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandState {
+    /// The session is gone or its pane is dead (`remain-on-exit`).
+    Exited,
+    /// The command may still be starting or exiting.
+    Busy,
+    /// The command waits for input or another event.
+    Blocked,
+}
+
+pub fn command_state(session_id: &str) -> Result<CommandState> {
+    let target = to_exact_pane_target(session_id);
     let output = Command::new("tmux")
-        .args(["has-session", "-t", &target])
+        .args([
+            "display-message",
+            "-p",
+            "-t",
+            &target,
+            "#{pane_dead} #{pane_tty}",
+        ])
         .output()
-        .context("failed to execute tmux has-session")?;
-    target_outcome(output, "has-session").map(|output| output.is_some())
+        .context("failed to execute tmux display-message")?;
+    let Some(output) = target_outcome(output, "display-message")? else {
+        return Ok(CommandState::Exited);
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // On some tmux versions display-message succeeds with empty format values
+    // for a vanished target.
+    let Some(tty) = stdout.trim_end().strip_prefix("0 ") else {
+        return Ok(CommandState::Exited);
+    };
+    // Where process states are unavailable, a live pane is all there is to know.
+    Ok(match process::is_tty_blocked(tty) {
+        Ok(false) => CommandState::Busy,
+        Ok(true) | Err(_) => CommandState::Blocked,
+    })
 }
 
 #[derive(Debug)]

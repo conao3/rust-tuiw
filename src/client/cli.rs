@@ -243,12 +243,41 @@ fn print_output<T: Serialize>(global: &GlobalArgs, output: &T) -> Result<(), Cli
     Ok(())
 }
 
-const IMMEDIATE_EXIT_CHECK_DELAY: Duration = Duration::from_millis(50);
+/// How long the command must stay blocked before `create-session` reports success.
+const COMMAND_SETTLE_TIME: Duration = Duration::from_millis(50);
+/// A command that is still alive after this long did not exit immediately, even
+/// if it never blocks (provisional).
+const COMMAND_SETTLE_LIMIT: Duration = Duration::from_secs(2);
+const COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const WAIT_DEFAULT_TIMEOUT_MS: u64 = 10_000;
 
 fn immediate_exit_error(command: &str) -> CliError {
     CliError::Target(format!("command exited immediately: {command}"))
+}
+
+/// Waits until the command has settled or exited. `new-session` returns before
+/// the pane process has run, so elapsed time alone cannot tell a running command
+/// from one that has not had CPU time to fail yet.
+fn command_stays_alive(session_id: &str) -> Result<bool, CliError> {
+    let start = Instant::now();
+    let mut blocked_since: Option<Instant> = None;
+    loop {
+        match wrapper::command_state(session_id).map_err(target)? {
+            wrapper::CommandState::Exited => return Ok(false),
+            wrapper::CommandState::Busy => blocked_since = None,
+            wrapper::CommandState::Blocked => {
+                let since = *blocked_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= COMMAND_SETTLE_TIME {
+                    return Ok(true);
+                }
+            }
+        }
+        if start.elapsed() >= COMMAND_SETTLE_LIMIT {
+            return Ok(true);
+        }
+        std::thread::sleep(COMMAND_POLL_INTERVAL);
+    }
 }
 
 /// Everything `create-session` does after `new-session` succeeded.
@@ -261,8 +290,7 @@ fn finish_create_session(
     if !wrapper::set_session_metadata(session_id, command, cwd).map_err(target)? {
         return Err(immediate_exit_error(command));
     }
-    std::thread::sleep(IMMEDIATE_EXIT_CHECK_DELAY);
-    if !wrapper::session_exists(session_id).map_err(target)? {
+    if !command_stays_alive(session_id)? {
         return Err(immediate_exit_error(command));
     }
     print_output(

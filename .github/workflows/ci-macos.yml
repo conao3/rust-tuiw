@@ -1,0 +1,62 @@
+name: CI (macOS)
+
+on:
+  schedule:
+    - cron: '0 18 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest]
+        toolchain: [pinned, nightly]
+    continue-on-error: ${{ matrix.toolchain == 'nightly' }}
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain == 'nightly' && 'nightly' || '' }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install the Rust toolchain
+        if: matrix.toolchain == 'pinned'
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+      - name: Install the nightly Rust toolchain
+        if: matrix.toolchain == 'nightly'
+        run: |
+          rustup toolchain install nightly --profile minimal
+          rustup show active-toolchain
+      - uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-test-
+            ${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-
+            ${{ runner.os }}-cargo-
+      - name: Install tmux (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y tmux
+      - name: Install tmux (macOS)
+        if: runner.os == 'macOS'
+        run: brew install tmux
+      - run: cargo check --all-features
+      - run: cargo test --all-features

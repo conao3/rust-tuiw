@@ -52,11 +52,7 @@ jobs:
             ${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-test-
             ${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-
             ${{ runner.os }}-cargo-
-      - name: Install tmux (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y tmux
-      - name: Install tmux (macOS)
-        if: runner.os == 'macOS'
+      - name: Install tmux
         run: brew install tmux
       - run: cargo check --all-features
       - run: cargo test --all-features

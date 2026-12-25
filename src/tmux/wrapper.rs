@@ -42,6 +42,15 @@ fn is_executable(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Every tmux call goes through here. `-u` marks the client as UTF-8 capable; without
+/// it, a non-UTF-8 locale makes tmux replace tabs, newlines, and non-ASCII characters
+/// of printed values with `_`.
+fn tmux() -> Command {
+    let mut command = Command::new("tmux");
+    command.arg("-u");
+    command
+}
+
 fn to_tmux_session_name(session_id: &str) -> String {
     format!("tuiw-{}", session_id)
 }
@@ -70,22 +79,17 @@ fn is_transient_new_session_stderr(stderr: &str) -> bool {
     stderr.contains("fork failed") || stderr.contains("server exited unexpectedly")
 }
 
+/// Starts the session in `cwd` through the working directory of the tmux client: tmux
+/// expands formats in `new-session -c`, and `#(...)` in a directory name would run a
+/// shell command.
 pub fn create_session(session_id: &str, command: &str, cwd: &str) -> Result<()> {
     let name = to_tmux_session_name(session_id);
-    let cwd = escape_trailing_semicolon(cwd);
     let command = escape_trailing_semicolon(command);
     let mut attempt = 1;
     loop {
-        let output = Command::new("tmux")
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                &name,
-                "-c",
-                cwd.as_ref(),
-                command.as_ref(),
-            ])
+        let output = tmux()
+            .args(["new-session", "-d", "-s", &name, "--", command.as_ref()])
+            .current_dir(cwd)
             .output()
             .context("failed to execute tmux new-session")?;
 
@@ -94,7 +98,7 @@ pub fn create_session(session_id: &str, command: &str, cwd: &str) -> Result<()> 
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
         if attempt >= NEW_SESSION_ATTEMPTS || !is_transient_new_session_stderr(&stderr) {
-            anyhow::bail!("tmux new-session failed: {}", stderr);
+            anyhow::bail!("tmux new-session failed: {}", stderr.trim_end());
         }
         attempt += 1;
         std::thread::sleep(NEW_SESSION_RETRY_PAUSE);
@@ -124,7 +128,7 @@ pub fn set_session_metadata(session_id: &str, command: &str, cwd: &str) -> Resul
     let target = to_exact_pane_target(session_id);
     let command = escape_trailing_semicolon(command);
     let cwd = escape_trailing_semicolon(cwd);
-    let output = Command::new("tmux")
+    let output = tmux()
         .args([
             "set-option",
             "-t",
@@ -142,7 +146,7 @@ pub fn set_session_metadata(session_id: &str, command: &str, cwd: &str) -> Resul
 
 pub fn send_input(session_id: &str, keys: &[String], literal: bool, newline: bool) -> Result<()> {
     let target = to_exact_pane_target(session_id);
-    let mut command = Command::new("tmux");
+    let mut command = tmux();
     command.args(["send-keys", "-t", &target]);
     if literal {
         command.arg("-l");
@@ -200,7 +204,7 @@ pub fn capture_pane(session_id: &str, options: CaptureOptions) -> Result<String>
         args.push("-J");
     }
 
-    let output = Command::new("tmux")
+    let output = tmux()
         .args(&args)
         .output()
         .context("failed to execute tmux capture-pane")?;
@@ -235,7 +239,7 @@ pub fn capture_for_wait(
 ) -> std::result::Result<WaitCapture, WaitCaptureError> {
     let target = to_exact_pane_target(session_id);
     let separator = format!("tuiw-capture-separator-{}", uuid::Uuid::new_v4().simple());
-    let mut command = Command::new("tmux");
+    let mut command = tmux();
     command.args(["capture-pane", "-p", "-t", &target]);
     if needs_history {
         command
@@ -278,7 +282,7 @@ fn split_wait_capture<'a>(stdout: &'a str, separator: &str) -> Option<(&'a str, 
 
 pub fn kill_session(session_id: &str) -> Result<bool> {
     let target = to_exact_session_target(session_id);
-    let output = Command::new("tmux")
+    let output = tmux()
         .args(["kill-session", "-t", &target])
         .output()
         .context("failed to execute tmux kill-session")?;
@@ -298,7 +302,7 @@ pub enum CommandState {
 
 pub fn command_state(session_id: &str) -> Result<CommandState> {
     let target = to_exact_pane_target(session_id);
-    let output = Command::new("tmux")
+    let output = tmux()
         .args([
             "display-message",
             "-p",
@@ -385,7 +389,7 @@ pub fn list_sessions() -> Result<Vec<SessionMetadata>> {
     let format = session_format(&separator, false);
     let mut retried = false;
     let output = loop {
-        let output = Command::new("tmux")
+        let output = tmux()
             .args(["list-sessions", "-F", &format])
             .output()
             .context("failed to execute tmux list-sessions")?;
@@ -416,7 +420,7 @@ pub fn describe_session(session_id: &str) -> Result<Option<SessionDetails>> {
     let separator = format!("<tuiw-{}>", uuid::Uuid::new_v4().simple());
     let format = session_format(&separator, true);
     let target = to_exact_pane_target(session_id);
-    let output = Command::new("tmux")
+    let output = tmux()
         .args(["display-message", "-p", "-t", &target, &format])
         .output()
         .context("failed to execute tmux display-message")?;
@@ -443,7 +447,7 @@ pub fn describe_session(session_id: &str) -> Result<Option<SessionDetails>> {
 
 pub fn resize_session(session_id: &str, width: u16, height: u16) -> Result<bool> {
     let target = to_exact_pane_target(session_id);
-    let output = Command::new("tmux")
+    let output = tmux()
         .args([
             "resize-window",
             "-t",

@@ -239,8 +239,7 @@ fn missing_session(session_id: &str) -> CliError {
 
 fn print_output<T: Serialize>(global: &GlobalArgs, output: &T) -> Result<(), CliError> {
     let value = serde_json::to_value(output).map_err(|err| CliError::Other(err.to_string()))?;
-    emit(global, &value);
-    Ok(())
+    emit(global, &value)
 }
 
 /// How long the command must stay blocked before `create-session` reports success.
@@ -412,10 +411,8 @@ pub fn run_client(cli: Cli) -> Result<(), CliError> {
                 ));
             }
             ensure_tmux_available()?;
-            let current =
-                std::env::current_dir().map_err(|err| CliError::Other(err.to_string()))?;
-            let cwd = current
-                .join(args.cwd.as_deref().unwrap_or("."))
+            let cwd = args.cwd.as_deref().filter(|cwd| !cwd.is_empty());
+            let cwd = std::path::Path::new(cwd.unwrap_or("."))
                 .canonicalize()
                 .map_err(|err| CliError::Target(format!("--cwd: {err}")))?;
             if !cwd.is_dir() {

@@ -43,8 +43,8 @@ treefmt:
 .PHONY: ci
 ci:
 	cargo fmt --check
-	cargo clippy --all-targets --all-features -- -D warnings
-	cargo test --all-features
+	cargo clippy --locked --all-targets --all-features -- -D warnings
+	cargo test --locked --all-features
 
 .PHONY: coverage
 coverage:

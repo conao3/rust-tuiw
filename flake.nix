@@ -44,12 +44,17 @@
           cargoLock = {
             lockFile = ./Cargo.lock;
           };
-          nativeBuildInputs = with pkgs; [pkg-config];
-          buildInputs = with pkgs; [tmux];
+          nativeBuildInputs = [pkgs.makeWrapper];
+          nativeCheckInputs = [pkgs.tmux];
+          # A tmux on the user's PATH takes precedence, so that the client matches a running server.
+          postInstall = ''
+            wrapProgram $out/bin/tuiw --suffix PATH : ${pkgs.lib.makeBinPath [pkgs.tmux]}
+          '';
           meta = {
             description = "TUI applications wrapper with tmux for headless operation";
             homepage = "https://github.com/conao3/rust-tuiw";
             license = pkgs.lib.licenses.asl20;
+            mainProgram = "tuiw";
           };
         };
 

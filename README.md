@@ -30,7 +30,7 @@ Install via crates.io.
 cargo install tuiw
 ```
 
-or install via nixpkgs.
+or run it from the Nix flake, which falls back to its own tmux when none is in `PATH`.
 
 ```bash
 nix shell github:conao3/rust-tuiw
@@ -47,7 +47,7 @@ cargo build --release
 
 ### Basic Usage
 
-tuiw takes arguments in the AWS CLI grammar: `tuiw [global options] session <subcommand> [--parameter value ...]`. Every parameter is named (`--kebab-case`), booleans come in `--flag` / `--no-flag` pairs, and file-enabled string parameters such as `--command` and `--cwd` read a value starting with `file://` from that file (`file:///dev/stdin` reads stdin). `--text` and `--contains` always take literal strings.
+tuiw takes arguments in the AWS CLI grammar: `tuiw [global options] session <subcommand> [--parameter value ...]`. Every parameter is named (`--kebab-case`), booleans come in `--flag` / `--no-flag` pairs, and file-enabled string parameters such as `--command` and `--cwd` read a value starting with `file://` from that file (`file:///dev/stdin` reads stdin; the content must be UTF-8 without NUL bytes). `--text` and `--contains` always take literal strings.
 
 #### 1. Create a Session
 
@@ -93,7 +93,8 @@ tuiw session send-keys --session-id 2a638ef5 --keys "echo hello"
 ```
 
 Use `--text` to send input literally. This preserves text such as `Down`, a
-leading dash, or a trailing semicolon. `--keys` still interprets key names.
+leading dash, or a trailing semicolon. `--keys` still interprets key names. tmux
+rejects input longer than about 16 KB in one call; split longer text over several calls.
 
 ```bash
 tuiw session send-keys --session-id 2a638ef5 --text Down
@@ -170,9 +171,9 @@ tuiw session delete-session --session-id 2a638ef5
 
 #### Common options
 
-- `--output json|text|table` (default `json`) shapes the output. Output keys are PascalCase.
+- `--output json|text|table` (default `json`) shapes the output. Output keys are PascalCase. `table` prints `list-sessions` with one row per session.
 - `help` works at every level: `tuiw help`, `tuiw session help`, `tuiw session send-keys help`. `--debug` prints the parsed parameters to stderr. `--version` prints the version.
-- Exit codes: 0 on success, 252 for a syntax or parameter error, 254 when tmux or the target fails (`tmux` not found in `PATH`, session not found, missing working directory, `create-session` command exited immediately, `wait-for-screen` timeout, session ends during `wait-for-screen`, or another tmux error), 255 for other failures.
+- Exit codes: 0 on success, 252 for a syntax or parameter error, 254 when tmux or the target fails (`tmux` not found in `PATH`, session not found, missing working directory, `create-session` command exited immediately, `wait-for-screen` timeout, session ends during `wait-for-screen`, or another tmux error), 255 for other failures, such as a failed write to stdout (`create-session` then leaves no session behind).
 
 ### Example: Automating vim
 
@@ -254,7 +255,7 @@ tuiw is a simple CLI wrapper around tmux. Each tuiw session corresponds to a tmu
 
 ### Primary: Claude Code Automation
 
-Claude Code currently lacks a headless interaction mode. By wrapping Claude Code with rust-tuiw, you can:
+Wrapping the interactive Claude Code TUI with rust-tuiw lets you:
 - Programmatically send commands
 - Monitor output changes
 - Automate coding workflows
@@ -282,6 +283,8 @@ See `Makefile` for available commands:
 - `make check` - Run cargo check
 - `make clippy` - Run clippy lints
 - `make fmt` - Format code
+- `make treefmt` - Format Rust and Nix code with `nix fmt`
+- `make ci` - Run the format check, clippy, and tests as CI does
 
 ## Release
 

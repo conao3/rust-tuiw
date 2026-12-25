@@ -44,6 +44,7 @@ fn shell_single_quote(s: &str) -> String {
 }
 
 /// The `tmux` wrapper. It always talks to the socket named by `TUIW_TEST_SOCKET`.
+/// tuiw passes `-u` before the tmux command; the wrapper adds it back in `exec`.
 /// When `TUIW_TEST_FAIL_CMD` names the tmux command in `$1`, it counts the call in
 /// `$TUIW_TEST_STATE_DIR/calls-<command>` and fails with `TUIW_TEST_FAIL_MSG` on
 /// stderr for the first `TUIW_TEST_FAIL_TIMES` calls (`always`: every call).
@@ -53,6 +54,8 @@ fn wrapper_script(real_tmux: &Path) -> String {
 : "${{TMUX_TMPDIR:?isolated tmux directory required}}"
 : "${{TUIW_TEST_SOCKET:?isolated tmux socket required}}"
 unset TMUX TMUX_PANE
+if [ "$1" != -u ]; then echo "tuiw must call tmux with -u" >&2; exit 1; fi
+shift
 if [ -n "${{TUIW_TEST_FAIL_CMD:-}}" ] && [ "$1" = "$TUIW_TEST_FAIL_CMD" ]; then
   count_file="$TUIW_TEST_STATE_DIR/calls-$1"
   n=0
@@ -64,7 +67,7 @@ if [ -n "${{TUIW_TEST_FAIL_CMD:-}}" ] && [ "$1" = "$TUIW_TEST_FAIL_CMD" ]; then
     exit 1
   fi
 fi
-exec {} -f /dev/null -L "$TUIW_TEST_SOCKET" "$@"
+exec {} -u -f /dev/null -L "$TUIW_TEST_SOCKET" "$@"
 "#,
         shell_single_quote(&real_tmux.to_string_lossy())
     )
@@ -296,6 +299,17 @@ impl TmuxTestEnv {
         output_with_deadline(cmd, &format!("tuiw {args:?}"))
     }
 
+    /// Runs a shell script in the test directory; `$TUIW` is the tuiw executable.
+    #[track_caller]
+    pub fn run_in_shell(&self, script: &str) -> Output {
+        let mut cmd = Command::new("/bin/sh");
+        self.apply_env(&mut cmd);
+        cmd.args(["-c", script])
+            .env("TUIW", env!("CARGO_BIN_EXE_tuiw"))
+            .current_dir(&self.temp_dir);
+        output_with_deadline(cmd, script)
+    }
+
     /// Runs tuiw with `args`; the tmux wrapper fails `tmux_command` with `message`
     /// for the first `times` calls (`None`: every call).
     #[track_caller]
@@ -331,7 +345,8 @@ impl TmuxTestEnv {
     pub fn tmux(&self, args: &[&str]) -> Output {
         let mut cmd = Command::new(&harness().real_tmux);
         self.apply_env(&mut cmd);
-        cmd.args(["-f", "/dev/null", "-L", &self.socket]).args(args);
+        cmd.args(["-u", "-f", "/dev/null", "-L", &self.socket])
+            .args(args);
         output_with_deadline(cmd, &format!("tmux {args:?}"))
     }
 

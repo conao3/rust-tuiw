@@ -6,6 +6,13 @@ on:
   push:
     branches: ["main", "master"]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -39,8 +46,7 @@ jobs:
           key: ${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-clippy-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-clippy-
-            ${{ runner.os }}-cargo-
-      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   test:
     name: Test
@@ -77,12 +83,10 @@ jobs:
           key: ${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-test-
-            ${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-
-            ${{ runner.os }}-cargo-
       - name: Install tmux
         run: sudo apt-get update && sudo apt-get install -y tmux
-      - run: cargo check --all-features
-      - run: cargo test --all-features
+      - run: cargo check --locked --all-features
+      - run: cargo test --locked --all-features
 
   coverage:
     name: Code Coverage
@@ -103,11 +107,10 @@ jobs:
           key: ${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-coverage-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-coverage-
-            ${{ runner.os }}-cargo-
       - name: Install tmux
         run: sudo apt-get update && sudo apt-get install -y tmux
-      - run: cargo install cargo-llvm-cov
-      - run: cargo llvm-cov --all-features --lcov --output-path lcov.info
+      - run: cargo install --locked cargo-llvm-cov
+      - run: cargo llvm-cov --locked --all-features --lcov --output-path lcov.info
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: coverage-report

@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::io::Write;
 
 use clap::error::ErrorKind;
 use clap::{Args, Parser, ValueEnum};
@@ -55,18 +56,30 @@ pub enum Parsed<C> {
 
 pub fn parse<C: Parser + std::fmt::Debug>(args: Vec<OsString>) -> Parsed<C> {
     let args = normalize_help(args);
-    let debug = args.iter().any(|arg| arg == "--debug");
-    if debug {
-        eprintln!("[debug] argv: {args:?}");
+    let mut command = C::command();
+    let parsed = command
+        .try_get_matches_from_mut(&args)
+        .and_then(|matches| Ok((matches.get_flag("debug"), C::from_arg_matches(&matches)?)));
+    match parsed {
+        Ok((debug, cli)) => {
+            if debug {
+                print_diagnostic(&format!("[debug] argv: {args:?}\n[debug] parsed: {cli:?}"));
+            }
+            Parsed::Run(cli)
+        }
+        Err(err) => {
+            // Without parsed parameters, any `--debug` argument counts.
+            if args.iter().any(|arg| arg == "--debug") {
+                print_diagnostic(&format!("[debug] argv: {args:?}"));
+            }
+            Parsed::Exit(print_clap_error(err.format(&mut command)))
+        }
     }
-    let cli = match C::try_parse_from(&args) {
-        Ok(cli) => cli,
-        Err(err) => return Parsed::Exit(print_clap_error(err)),
-    };
-    if debug {
-        eprintln!("[debug] parsed: {cli:?}");
-    }
-    Parsed::Run(cli)
+}
+
+/// Writes a line to stderr. A closed stderr must not change the exit code.
+fn print_diagnostic(message: &str) {
+    let _ = writeln!(std::io::stderr(), "{message}");
 }
 
 fn print_clap_error(err: clap::Error) -> i32 {
@@ -77,34 +90,52 @@ fn print_clap_error(err: clap::Error) -> i32 {
     }
 }
 
+/// Number of words that name a leaf command (`session get-screen`).
+const LEAF_COMMAND_WORDS: usize = 2;
+
+/// Turns `help` right after a leaf command into `--help`; clap handles the upper levels.
+/// Global options may stand before, between, and after the command words.
 fn normalize_help(mut args: Vec<OsString>) -> Vec<OsString> {
+    let mut words = 0;
     let mut i = 1;
-    while i < args.len() {
-        let arg = args[i].to_string_lossy();
+    while let Some(arg) = args.get(i).map(|arg| arg.to_string_lossy()) {
         if arg == "--output" {
             i += 2;
-        } else if arg.starts_with("--") {
+        } else if arg == "--debug" || arg.starts_with("--output=") {
+            i += 1;
+        } else if words < LEAF_COMMAND_WORDS && !arg.starts_with('-') {
+            words += 1;
             i += 1;
         } else {
+            if words == LEAF_COMMAND_WORDS && arg == "help" {
+                args[i] = "--help".into();
+            }
             break;
         }
-    }
-    let leaf = i + 2;
-    if args.get(leaf).is_some_and(|arg| arg == "help") {
-        args[leaf] = "--help".into();
     }
     args
 }
 
 pub fn parse_string(value: &str) -> Result<String, String> {
     match value.strip_prefix("file://") {
-        Some(path) => std::fs::read_to_string(path).map_err(|err| format!("read {path}: {err}")),
+        Some(path) => {
+            let content =
+                std::fs::read_to_string(path).map_err(|err| format!("read {path}: {err}"))?;
+            if content.contains('\0') {
+                return Err(format!("{path} contains a NUL byte"));
+            }
+            Ok(content)
+        }
         None => Ok(value.to_string()),
     }
 }
 
-pub fn emit(global: &GlobalArgs, value: &Value) {
-    print!("{}", render(global.output, value));
+pub fn emit(global: &GlobalArgs, value: &Value) -> Result<(), CliError> {
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(render(global.output, value).as_bytes())
+        .and_then(|()| stdout.flush())
+        .map_err(|err| CliError::Other(format!("failed to write to stdout: {err}")))
 }
 
 pub fn render(format: OutputFormat, value: &Value) -> String {
@@ -122,6 +153,7 @@ pub fn render(format: OutputFormat, value: &Value) -> String {
         OutputFormat::Table => render_table(value),
     }
 }
+
 fn scalar_text(value: &Value) -> String {
     match value {
         Value::Null => "None".into(),
@@ -172,7 +204,18 @@ fn render_text(value: &Value, out: &mut String) {
     }
 }
 
+/// The records of an object whose only value is a non-empty list of objects.
+fn sole_record_list(value: &Value) -> Option<&Value> {
+    let mut values = value.as_object()?.values();
+    let (Some(list), None) = (values.next(), values.next()) else {
+        return None;
+    };
+    let items = list.as_array()?;
+    (!items.is_empty() && items.iter().all(Value::is_object)).then_some(list)
+}
+
 fn render_table(value: &Value) -> String {
+    let value = sole_record_list(value).unwrap_or(value);
     let (header, rows): (Option<Vec<String>>, Vec<Vec<String>>) = match value {
         Value::Object(map) => (
             None,
@@ -260,7 +303,7 @@ pub fn run<C: Parser + std::fmt::Debug>(
         Parsed::Run(cli) => match execute(cli) {
             Ok(()) => 0,
             Err(err) => {
-                eprintln!("{}", err.message());
+                print_diagnostic(err.message());
                 err.exit_code()
             }
         },
@@ -341,6 +384,29 @@ mod tests {
     }
 
     #[test]
+    fn leaf_help_with_global_options_in_any_position() {
+        for args in [
+            &["--debug", "thing", "get-thing", "help"][..],
+            &["thing", "--debug", "get-thing", "help"],
+            &["thing", "get-thing", "--output", "text", "help"],
+            &["--output=text", "thing", "get-thing", "--debug", "help"],
+        ] {
+            assert_eq!(exit_code(args), 0, "{args:?}");
+        }
+        let args = run_ok(&["thing", "get-thing", "--name", "help"]);
+        assert_eq!(args.name.as_deref(), Some("help"));
+    }
+
+    #[test]
+    fn file_prefix_rejects_nul_bytes() {
+        let path = std::env::temp_dir().join(format!("tuiw-grammar-nul-{}", std::process::id()));
+        std::fs::write(&path, "a\0b").unwrap();
+        let result = parse_string(&format!("file://{}", path.display()));
+        std::fs::remove_file(&path).unwrap();
+        assert!(result.unwrap_err().contains("NUL"));
+    }
+
+    #[test]
     fn negated_flag_overrides_the_flag() {
         let args = run_ok(&["thing", "get-thing", "--auth", "--no-auth"]);
         assert!(!args.auth);
@@ -364,6 +430,19 @@ mod tests {
         assert_eq!(
             render(OutputFormat::Table, &value),
             "+----+---+\n| A  | x |\n| Bb | 1 |\n+----+---+\n"
+        );
+    }
+
+    #[test]
+    fn table_output_of_a_record_list_has_one_row_per_record() {
+        let value = serde_json::json!({"Things": [{"A": "x", "B": 1}, {"A": "yy", "B": 2}]});
+        assert_eq!(
+            render(OutputFormat::Table, &value),
+            "+----+---+\n| A  | B |\n+----+---+\n| x  | 1 |\n| yy | 2 |\n+----+---+\n"
+        );
+        assert_eq!(
+            render(OutputFormat::Table, &serde_json::json!({"Things": []})),
+            "+--------+----+\n| Things | [] |\n+--------+----+\n"
         );
     }
 }

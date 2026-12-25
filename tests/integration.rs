@@ -371,6 +371,79 @@ fn list_sessions_round_trips_command_with_tab_and_newline() {
 }
 
 #[test]
+fn metadata_round_trips_in_a_non_utf8_locale() {
+    let env = TmuxTestEnv::new();
+    let command = "sleep 30 # 日本語\ttab\nline";
+    let id = env.create(command);
+    for args in [
+        vec!["session", "list-sessions"],
+        vec!["session", "describe-session", "--session-id", &id],
+    ] {
+        let mut cmd = env.command();
+        cmd.args(&args).env("LC_ALL", "C");
+        let output = output_with_deadline(cmd, "tuiw with LC_ALL=C");
+        assert_success(&output, "tuiw with LC_ALL=C");
+        let value = json_of(&output);
+        let entry = value["Sessions"].get(0).unwrap_or(&value);
+        assert_output(
+            &output,
+            entry["Command"] == command,
+            &format!("Command should be {command:?}"),
+        );
+    }
+}
+
+#[test]
+fn create_session_takes_cwd_literally() {
+    let env = TmuxTestEnv::new();
+    let marker = env.home_dir().join("injected");
+    for name in [
+        "plain",
+        "a#{session_name}b",
+        "x#Sy",
+        "h##z",
+        "s#[z",
+        "h##[z",
+        "%H;",
+        "#(cd; touch injected)",
+    ] {
+        let cwd = env.temp_dir().join(name);
+        std::fs::create_dir(&cwd).expect("create cwd");
+        let cwd = cwd.canonicalize().expect("canonicalize cwd");
+        let create = env.run(&[
+            "session",
+            "create-session",
+            "--command",
+            "pwd > pwd.txt; exec sleep 30",
+            "--cwd",
+            cwd.to_str().unwrap(),
+        ]);
+        let id = session_id_of(&create);
+        let pwd = std::fs::read_to_string(cwd.join("pwd.txt")).unwrap_or_default();
+        assert_eq!(pwd.trim_end_matches('\n'), cwd.to_str().unwrap());
+        let listing = list(&env);
+        listing.check(
+            listing.entry(&id)["Cwd"] == cwd.to_str().unwrap(),
+            &format!("Cwd should be {cwd:?}"),
+        );
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!marker.exists(), "a directory name must not run a command");
+}
+
+#[test]
+fn create_session_in_a_deleted_directory() {
+    let env = TmuxTestEnv::new();
+    let run = |extra: &str| {
+        env.run_in_shell(&format!(
+            r#"mkdir -p gone && cd gone && rmdir ../gone && exec "$TUIW" session create-session --command 'sleep 30' {extra}"#
+        ))
+    };
+    assert_exit(&run(""), 254, "the default cwd is gone");
+    session_id_of(&run("--cwd /"));
+}
+
+#[test]
 fn list_sessions_round_trips_trailing_semicolons() {
     let env = TmuxTestEnv::new();
     let cwd = env.temp_dir().join("cwd;");
@@ -767,6 +840,42 @@ fn create_session_kills_its_session_when_an_option_write_fails() {
     );
     let listing = list(&env);
     listing.check(listing.sessions.is_empty(), "no session should be listed");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stdout_write_failure_exits_255_and_leaves_no_session() {
+    let env = TmuxTestEnv::new();
+    let output =
+        env.run_in_shell(r#"exec "$TUIW" session create-session --command 'sleep 30' > /dev/full"#);
+    assert_exit(&output, 255, "create-session with a full stdout");
+    assert_output(
+        &output,
+        stderr_of(&output).contains("failed to write to stdout"),
+        "stderr should name the write failure",
+    );
+    let listing = list(&env);
+    listing.check(listing.sessions.is_empty(), "no session should remain");
+}
+
+#[test]
+fn debug_as_a_text_value_prints_no_debug_output() {
+    let env = TmuxTestEnv::new();
+    let id = env.create("sleep 30");
+    let send = ["session", "send-keys", "--session-id", &id, "--text"];
+    let literal = env.run(&[&send[..], &["--debug"]].concat());
+    assert_success(&literal, "send-keys --text --debug");
+    assert_output(
+        &literal,
+        literal.stderr.is_empty(),
+        "stderr should be empty",
+    );
+    let debug = env.run(&[&send[..], &["x", "--debug"]].concat());
+    assert_output(
+        &debug,
+        stderr_of(&debug).contains("[debug] parsed:"),
+        "--debug should print the parsed parameters",
+    );
 }
 
 #[test]

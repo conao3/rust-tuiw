@@ -50,9 +50,7 @@ jobs:
           key: ${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-test-
-            ${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-
-            ${{ runner.os }}-cargo-
       - name: Install tmux
         run: brew install tmux
-      - run: cargo check --all-features
-      - run: cargo test --all-features
+      - run: cargo check --locked --all-features
+      - run: cargo test --locked --all-features

@@ -73,7 +73,9 @@ jobs:
         run: |
           rustup toolchain install nightly --profile minimal
           rustup show active-toolchain
+      # Artifacts of an older nightly are never reused, so only the pinned toolchain caches.
       - uses: actions/cache@v6.1.0
+        if: matrix.toolchain == 'pinned'
         with:
           path: |
             ~/.cargo/registry/index/
@@ -85,7 +87,6 @@ jobs:
             ${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-test-
       - name: Install tmux
         run: sudo apt-get update && sudo apt-get install -y tmux
-      - run: cargo check --locked --all-features
       - run: cargo test --locked --all-features
 
   coverage:
@@ -93,6 +94,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: [test]
+    env:
+      CARGO_LLVM_COV_VERSION: 0.9.4
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Install the Rust toolchain
@@ -109,7 +112,15 @@ jobs:
             ${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-coverage-
       - name: Install tmux
         run: sudo apt-get update && sudo apt-get install -y tmux
-      - run: cargo install --locked cargo-llvm-cov
+      # The two metadata files make `cargo install` skip a version that is already there.
+      - uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-llvm-cov
+            ~/.cargo/.crates.toml
+            ~/.cargo/.crates2.json
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-llvm-cov-${{ env.CARGO_LLVM_COV_VERSION }}
+      - run: cargo install --locked cargo-llvm-cov --version "$CARGO_LLVM_COV_VERSION"
       - run: cargo llvm-cov --locked --all-features --lcov --output-path lcov.info
       - uses: actions/upload-artifact@v7.0.2
         with:

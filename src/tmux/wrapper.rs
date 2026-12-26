@@ -144,10 +144,16 @@ pub fn set_session_metadata(session_id: &str, command: &str, cwd: &str) -> Resul
     target_outcome(output, "set-option").map(|output| output.is_some())
 }
 
+/// Leaves any tmux mode first: in copy mode, which a person who scrolls an attached
+/// session enters, tmux gives the keys to the mode and the program never sees them.
+/// The mode is checked first because tmux 3.1 and older have no `copy-mode -q`.
 pub fn send_input(session_id: &str, keys: &[String], literal: bool, newline: bool) -> Result<()> {
     let target = to_exact_pane_target(session_id);
     let mut command = tmux();
-    command.args(["send-keys", "-t", &target]);
+    command
+        .args(["if-shell", "-F", "-t", &target, "#{pane_in_mode}"])
+        .args([&format!("copy-mode -q -t {target}"), ";"])
+        .args(["send-keys", "-t", &target]);
     if literal {
         command.arg("-l");
     }

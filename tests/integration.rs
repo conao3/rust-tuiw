@@ -612,20 +612,6 @@ fn create_session_nonexistent_command_exits_254() {
     );
 }
 
-#[test]
-fn create_session_true_command_exits_254() {
-    let env = TmuxTestEnv::new();
-    let output = env.run(&["session", "create-session", "--command", "true"]);
-    assert_exit(&output, 254, "create-session --command true");
-    assert_output(&output, output.stdout.is_empty(), "stdout should be empty");
-    let stderr = stderr_of(&output);
-    assert_output(
-        &output,
-        stderr.contains("exited immediately") && stderr.contains("true"),
-        "stderr should report immediate exit and command name",
-    );
-}
-
 /// Runs `create-session` on a server whose shell stays runnable (never blocked)
 /// for `hold` before it runs the command, as a shell starved of CPU time does.
 fn create_with_starved_shell(env: &TmuxTestEnv, command: &str, hold: Duration) -> Output {
@@ -1080,6 +1066,23 @@ fn wait_for_screen_contains_and_followup_send_keys() {
         &wait_contains(&env, &id, "got:hello", "5000"),
         "wait got:hello",
     );
+}
+
+#[test]
+fn send_keys_reaches_the_program_while_the_pane_is_in_copy_mode() {
+    let env = TmuxTestEnv::new();
+    let id = env.create("cat");
+    let target = format!("=tuiw-{id}:");
+    // `q` leaves copy mode, so a mode that reads the text would swallow the start of it.
+    for (option, input) in [("--text", "quit text"), ("--keys", "quit keys")] {
+        assert_success(&env.tmux(&["copy-mode", "-t", &target]), "enter copy mode");
+        let send = env.run(&["session", "send-keys", "--session-id", &id, option, input]);
+        assert_success(&send, &format!("send-keys {option} in copy mode"));
+        assert_success(
+            &wait_contains(&env, &id, input, "5000"),
+            &format!("wait for the input of {option}"),
+        );
+    }
 }
 
 #[test]

@@ -102,6 +102,8 @@ tuiw session send-keys --session-id 2a638ef5 --text --example --no-newline
 tuiw session send-keys --session-id 2a638ef5 --keys=--example --no-newline
 ```
 
+If the pane is in a tmux mode such as copy mode, `send-keys` leaves the mode first so that the input reaches the program.
+
 To send keys without Enter, use `--no-newline`:
 
 ```bash

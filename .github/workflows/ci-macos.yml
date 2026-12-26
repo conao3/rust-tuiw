@@ -40,7 +40,9 @@ jobs:
         run: |
           rustup toolchain install nightly --profile minimal
           rustup show active-toolchain
+      # Artifacts of an older nightly are never reused, so only the pinned toolchain caches.
       - uses: actions/cache@v6.1.0
+        if: matrix.toolchain == 'pinned'
         with:
           path: |
             ~/.cargo/registry/index/
@@ -52,5 +54,4 @@ jobs:
             ${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-test-
       - name: Install tmux
         run: brew install tmux
-      - run: cargo check --locked --all-features
       - run: cargo test --locked --all-features

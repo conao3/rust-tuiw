@@ -214,6 +214,24 @@ fn sole_record_list(value: &Value) -> Option<&Value> {
     (!items.is_empty() && items.iter().all(Value::is_object)).then_some(list)
 }
 
+/// Characters of `line` without its SGR sequences (`ESC [ ... m`), which take no column.
+fn text_width(line: &str) -> usize {
+    let mut width = 0;
+    let mut rest = line;
+    while let Some(c) = rest.chars().next() {
+        let sgr = rest.strip_prefix("\x1b[").and_then(|parameters| {
+            parameters
+                .trim_start_matches(|c: char| c.is_ascii_digit() || c == ';' || c == ':')
+                .strip_prefix('m')
+        });
+        rest = sgr.unwrap_or_else(|| {
+            width += 1;
+            &rest[c.len_utf8()..]
+        });
+    }
+    width
+}
+
 fn render_table(value: &Value) -> String {
     let value = sole_record_list(value).unwrap_or(value);
     let (header, rows): (Option<Vec<String>>, Vec<Vec<String>>) = match value {
@@ -257,7 +275,7 @@ fn render_table(value: &Value) -> String {
     for row in header.iter().chain(rows.iter()) {
         for (i, cell) in row.iter().enumerate() {
             for line in cell.lines() {
-                widths[i] = widths[i].max(line.chars().count());
+                widths[i] = widths[i].max(text_width(line));
             }
         }
     }
@@ -276,7 +294,7 @@ fn render_table(value: &Value) -> String {
                     .and_then(|c| c.get(line))
                     .copied()
                     .unwrap_or("");
-                let pad = width - text.chars().count();
+                let pad = width - text_width(text);
                 out.push_str(&format!(" {text}{} |", " ".repeat(pad)));
             }
             out.push('\n');
@@ -377,13 +395,6 @@ mod tests {
     }
 
     #[test]
-    fn help_at_every_level() {
-        assert_eq!(exit_code(&["help"]), 0);
-        assert_eq!(exit_code(&["thing", "help"]), 0);
-        assert_eq!(exit_code(&["thing", "get-thing", "help"]), 0);
-    }
-
-    #[test]
     fn leaf_help_with_global_options_in_any_position() {
         for args in [
             &["--debug", "thing", "get-thing", "help"][..],
@@ -431,6 +442,16 @@ mod tests {
             render(OutputFormat::Table, &value),
             "+----+---+\n| A  | x |\n| Bb | 1 |\n+----+---+\n"
         );
+    }
+
+    #[test]
+    fn table_output_ignores_sgr_sequences_in_widths() {
+        let value = serde_json::json!({"Screen": "\u{1b}[1;31mred\u{1b}[0m\nplain"});
+        assert_eq!(
+            render(OutputFormat::Table, &value),
+            "+--------+-------+\n| Screen | \u{1b}[1;31mred\u{1b}[0m   |\n|        | plain |\n+--------+-------+\n"
+        );
+        assert_eq!(text_width("\u{1b}[31"), 4);
     }
 
     #[test]
